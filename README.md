@@ -254,3 +254,8 @@ see [SECURITY.md](SECURITY.md).
 
 [MIT License](LICENSE) · Copyright © 2026 Can Yazicioglu.
 Third-party dependencies and lab targets retain their own licenses.
+
+
+## Author and current profile
+
+[Can Yazıcıoğlu](https://canyazicioglu.com) · [Current CV](https://canyazicioglu.com/Can_Yazicioglu_CV.pdf) · [Research](https://canyazicioglu.com/research.html) · [LinkedIn](https://www.linkedin.com/in/canyaziciogluln/) · [ORCID](https://orcid.org/0009-0002-5685-7479)
