@@ -87,9 +87,13 @@ def safe_source_lines(text, python):
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
         else:
             merged.append((start, end))
-    for start, end in reversed(merged):
-        text = text[:start] + '"[REDACTED]"' + "\n" * text[start:end].count("\n") + text[end:]
-    return text.splitlines()
+    # One join keeps masking linear for files with many literals.
+    pieces, cursor = [], 0
+    for start, end in merged:
+        pieces += (text[cursor:start], '"[REDACTED]"' + "\n" * text.count("\n", start, end))
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces).splitlines()
 
 
 def literal_secret(value):

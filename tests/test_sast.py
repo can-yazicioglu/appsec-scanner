@@ -1,4 +1,6 @@
 import json
+import time
+from pathlib import Path
 
 import pytest
 
@@ -79,6 +81,32 @@ def test_js_comments_and_literal_eval_are_not_calls():
     assert not javascript_patterns('// eval(input)\nconst note = "eval(input)";\n/* eval(input) */')
     rules = javascript_patterns("const query = `SELECT * FROM items WHERE id=${user}`;")
     assert (1, "sql-construction") in rules
+
+
+def test_evidence_masking_stays_linear_for_many_literals(tmp_path):
+    (tmp_path / "table.js").write_text(
+        "const t = [" + '"",' * 300_000 + "];\neval(user);\n", encoding="utf-8"
+    )
+    started = time.perf_counter()
+    with Repository(":memory:") as repo:
+        sid = run_source_scan(tmp_path, repo)
+        assert repo.get_scan(sid)["status"] == "completed"
+        assert [r["evidence"]["source"] for r in repo.list_findings(sid)] == ["eval(user);"]
+    assert time.perf_counter() - started < 10
+
+
+def test_python_js_evidence_matches_published_sample():
+    sample = json.loads(Path("examples/sample-fixture-sast.json").read_text(encoding="utf-8"))
+    with Repository(":memory:") as repo:
+        results = repo.list_findings(run_source_scan("tests/fixtures/source", repo))
+
+    def by_location(findings):
+        return {
+            (f["location"]["file_path"], f["location"]["line"], f["location"]["pattern_id"]): f["evidence"]
+            for f in findings
+        }
+
+    assert by_location(results) == by_location(sample["findings"])
 
 
 def test_source_cli_export_and_dashboard(tmp_path):
