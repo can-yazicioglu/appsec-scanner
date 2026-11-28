@@ -38,7 +38,7 @@ A portfolio and learning project with explicitly documented coverage.
 | XSS | Reflection checks and supported GET query execution in Chromium | Expected probe alert required for confirmation |
 | SQL injection | Repeated baseline, boolean, and control comparisons | Stable differential behavior; errors alone stay suspected |
 | IDOR | Explicit JSON resources across two verified accounts | Matching resource identity and protected content required |
-| Source analysis | Python/JavaScript SQL construction, eval, secret-like literals | Suspected findings; source is never executed |
+| Source analysis | Python/JavaScript SQL construction, eval, secret-like literals. Opt-in C/C++ shell commands and format strings built from non-literal values | Suspected findings; source is never executed |
 | Dashboard | Stored scans, findings, filters, JSON exports | Local, read-only SQLite access |
 
 ## Quick start
@@ -105,7 +105,7 @@ dynamic responses conservatively remain unconfirmed. No timing-based claims.
 
 Mappings explicitly use **OWASP Top 10:2021**, not a mixture of editions:
 [A03 Injection](https://top10.owasp.org/2021/A03_2021-Injection/) for XSS, SQLi,
-SQL construction and eval; [A01 Broken Access Control](https://top10.owasp.org/2021/A01_2021-Broken_Access_Control/)
+SQL construction, eval, shell commands and format strings; [A01 Broken Access Control](https://top10.owasp.org/2021/A01_2021-Broken_Access_Control/)
 for IDOR; [A07 Identification and Authentication Failures](https://top10.owasp.org/2021/A07_2021-Identification_and_Authentication_Failures/)
 for suspected hardcoded credentials. Pattern findings are contextual mappings,
 not claims that a complete OWASP category was assessed.
@@ -180,6 +180,7 @@ remain environment-backed; protected assertion values never appear in exports.
 ```sh
 appsec source-scan /path/to/authorized/source --output results/source.json
 appsec source-scan tests/fixtures/source --output results/source-fixture.json
+appsec source-scan tests/fixtures/native --language c --language cpp --output results/native-fixture.json
 appsec --db results/appsec.db dashboard
 ```
 
@@ -195,8 +196,63 @@ Locations are source-relative paths and one-based lines. Quoted source literals
 are masked before evidence is stored, including multiline literals. Symlinks
 are skipped; `.git`, `.venv`, `venv`, `node_modules`, build directories and Python
 caches are excluded. Default bounds: 500 files, 1 MB/file, 10 MB total; CLI flags
-can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`. Parse/read
-errors and reached limits produce failed/partial status. UTF-8 source only.
+can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`, and the C and
+C++ extensions listed below. Parse/read errors and reached limits produce
+failed/partial status. UTF-8 source only.
+
+### C and C++ (unreleased)
+
+```sh
+appsec source-scan /path/to/authorized/source --language c --language cpp
+```
+
+Directory scans read Python and JavaScript unless `--language` is given, so
+existing scans keep their results. Each `--language` adds one of `python`,
+`javascript`, `c` or `cpp`, and naming any language replaces the default set. `c`
+selects `.c` and `.h` files. `cpp` selects `.cc`, `.cpp`, `.cxx`, `.hh`, `.hpp`,
+`.hxx`, and as in GCC the upper-case `.C` and `.H`. A single file is scanned by its
+extension. If `--language` is also given and leaves out that file's language, the
+scan is refused.
+
+C and C++ files use a lexical scanner. Comments, string and character literals and
+C++ raw strings are masked before matching. A string or character literal that is
+never closed masks the rest of its line, and an unclosed block comment or raw string
+masks the rest of the file. Lines end at LF or CRLF. Two rules report calls whose
+key argument is not a string literal:
+
+* `command-execution`: `system` and `popen`, including `std::system` and the
+  Windows `_popen`, `_wsystem`, `_wpopen`, `_tsystem` and `_tpopen` forms.
+  `system(NULL)`, which only checks that a shell exists, is not reported, also with
+  a cast such as `(char *)NULL`.
+* `format-string`: the format argument of `printf`, `fprintf`, `sprintf`,
+  `snprintf`, `dprintf`, `asprintf`, `syslog`, the wide `wprintf`, `fwprintf` and
+  `swprintf`, and the Windows `_tprintf`, `_ftprintf`, `_snprintf` and `_snwprintf`.
+
+These count as literal: adjacent literals, `__FILE__` and the other predefined
+string macros, a macro joined to a literal as in `"%" PRIu64` or `PROG ": %s"`, an
+object-like macro whose every definition in the same file is literal by these
+rules, parentheses or a cast around a literal, the gettext lookups `_`, `N_`,
+`gettext`, `dgettext`, `dcgettext`, `ngettext`, `dngettext` and `dcngettext`, and
+the Windows `_T`, `_TEXT`, `__T`, `TEXT` and `__TEXT` macros around a literal. A
+call with a literal before its format position, such as the C++
+`swprintf(buffer, L"%ls", text)` overload, is left alone. Explicit member calls
+such as `obj.printf(...)` and `ptr->system(...)`, functions in other namespaces or
+class templates, and declarations are not reported.
+
+Both rules map to A03 Injection and every result is suspected. Files are never
+compiled or preprocessed. Macros from included headers or other files are not
+expanded, so `printf(FMT)` is reported when `FMT` comes from a header. Conditional
+compilation is not evaluated and macro bodies are skipped. The `v` variants such as
+`vprintf` are not checked, because they forward a format that a wrapper function
+received, and calls of such wrappers are not followed. A format chosen by a
+conditional expression is reported even when both choices are literals. An
+identifier directly before the name, alone or followed by `*` or `&`, reads as a
+return type, so a statement macro without a semicolon or an expression such as
+`mask & system(cmd)` hides that call. Inside a class, a call of a member function
+named `system` or `printf` without `this->` is reported. Evidence lines are split on
+newlines only, so form feeds do not shift them. Memory-safety functions such as
+`gets` and `strcpy` are not covered yet. The fixtures in `tests/fixtures/native` are
+text only and are never built.
 
 ## Reproduce the portfolio demo
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from .config import ScanConfig, load_json
 from .exporter import dumps_export, export_scan
 from .repository import Repository
+from .sast import SOURCE_LANGUAGES, run_source_scan
 from .scanner import run_scan
 
 
@@ -53,9 +54,16 @@ def parser():
     export.add_argument("--output")
     commands.add_parser("scans", help="List recent scans")
     source = commands.add_parser(
-        "source-scan", help="Review explicit local Python/JavaScript source without executing it"
+        "source-scan", help="Review explicit local Python, JavaScript, C or C++ source without executing it"
     )
     source.add_argument("source")
+    source.add_argument(
+        "--language",
+        dest="languages",
+        action="append",
+        choices=SOURCE_LANGUAGES,
+        help="Language to read from a directory, repeatable (default: python and javascript)",
+    )
     source.add_argument("--max-files", type=int, default=500)
     source.add_argument("--max-file-bytes", type=int, default=1_000_000)
     source.add_argument("--max-total-bytes", type=int, default=10_000_000)
@@ -76,11 +84,10 @@ def main(argv=None):
             return 0
         with Repository(args.db) as repository:
             if args.command == "source-scan":
-                from .sast import run_source_scan
-
                 scan_id = run_source_scan(
                     args.source,
                     repository,
+                    languages=args.languages,
                     max_files=args.max_files,
                     max_file_bytes=args.max_file_bytes,
                     max_total_bytes=args.max_total_bytes,

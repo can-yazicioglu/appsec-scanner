@@ -39,3 +39,18 @@ def test_real_source_scan_renders_file_locations_manual_review_and_redaction(tmp
     pages = [listing, download] + [client.get(f"/findings/{f['id']}").get_data(as_text=True)
                                    for f in exported["findings"]]
     assert not any(secret in page for page in pages for secret in FIXTURE_SECRETS)
+
+
+def test_c_cpp_findings_render_as_suspected_with_masked_literals(tmp_path):
+    db, out = tmp_path / "native.db", tmp_path / "native.json"
+    native = ["source-scan", "tests/fixtures/native", "--language", "c", "--language", "cpp"]
+    assert cli.main(["--db", str(db), *native, "--output", str(out)]) == 0
+    exported = json.loads(out.read_text(encoding="utf-8"))
+    client = create_app(db).test_client()
+    assert {f["evidence"]["verification"]["language"] for f in exported["findings"]} == {"c", "cpp"}
+    listing = client.get(f"/scans/{exported['scan']['id']}").get_data(as_text=True)
+    assert listing.count("confidence-suspected") == len(exported["findings"]) == 6
+    for finding in exported["findings"]:
+        html = client.get(f"/findings/{finding['id']}").get_data(as_text=True)
+        assert "Manual review required." in html and "Confirmed</span>" not in html
+        assert finding["location"]["pattern_id"] in html and "fixture-archive" not in html

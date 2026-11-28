@@ -1,4 +1,5 @@
 import json
+import shutil
 import time
 from pathlib import Path
 
@@ -8,7 +9,7 @@ from appsec.cli import main
 from appsec.exporter import export_scan
 from appsec.models import normalize_finding
 from appsec.repository import Repository
-from appsec.sast import javascript_patterns, run_source_scan
+from appsec.sast import SOURCE_LANGUAGES, c_patterns, javascript_patterns, run_source_scan
 
 
 def test_python_js_rules_suspected_and_source_relative(tmp_path):
@@ -121,3 +122,257 @@ def test_source_cli_export_and_dashboard(tmp_path):
     page = client.get(f"/findings/{payload['findings'][0]['id']}")
     assert page.status_code == 200
     assert b"Manual review" in page.data or b"manual review" in page.data
+
+
+NATIVE = "tests/fixtures/native"
+NATIVE_FINDINGS = [
+    ("insecure.c", 9, "command-execution"),
+    ("insecure.c", 14, "format-string"),
+    ("insecure.c", 15, "format-string"),
+    ("insecure.c", 20, "command-execution"),
+    ("insecure.cpp", 9, "format-string"),
+    ("insecure.cpp", 10, "command-execution"),
+]
+
+
+def locations(results):
+    return sorted(
+        (r["location"]["file_path"], r["location"]["line"], r["location"]["pattern_id"]) for r in results
+    )
+
+
+def evidence(results):
+    return {(r["location"]["file_path"], r["location"]["line"]): r["evidence"]["source"] for r in results}
+
+
+def test_c_cpp_rules_report_exact_suspected_injection_findings(tmp_path):
+    with Repository(tmp_path / "native.db") as repo:
+        sid = run_source_scan(NATIVE, repo, languages=["c", "cpp"])
+        assert repo.get_scan(sid)["status"] == "completed"
+        results = repo.list_findings(sid)
+        assert locations(results) == NATIVE_FINDINGS
+        assert {r["check_id"] for r in results} == {"sast.command-execution", "sast.format-string"}
+        assert all(r["confidence"] == "suspected" and r["severity"] == "high" for r in results)
+        assert all(
+            r["owasp"] == {"edition": "2021", "category": "A03:2021", "name": "Injection"} for r in results
+        )
+        languages = {r["location"]["file_path"]: r["evidence"]["verification"]["language"] for r in results}
+        assert languages == {"insecure.c": "c", "insecure.cpp": "cpp"}
+        assert all(r["evidence"]["verification"]["executed"] is False for r in results)
+        sources = evidence(results)
+        assert sources[("insecure.c", 20)] == 'return popen(directory, "[REDACTED]");'
+        assert sources[("insecure.cpp", 10)] == 'std::system(("[REDACTED]" + entry).c_str());'
+        assert "fixture-archive" not in json.dumps(export_scan(repo, sid))
+    assert b"fixture-archive" not in (tmp_path / "native.db").read_bytes()
+
+
+def test_directory_scans_read_c_cpp_only_when_selected(tmp_path):
+    mixed = tmp_path / "mixed"
+    shutil.copytree("tests/fixtures/source", mixed)
+    shutil.copytree(NATIVE, mixed / "native")
+    with Repository(":memory:") as repo:
+        sid = run_source_scan(NATIVE, repo)
+        assert repo.get_scan(sid)["status"] == "partial" and repo.list_findings(sid) == []
+        assert repo.get_scan(sid)["limitations"] == ["No supported source files were analyzed."]
+        default = repo.list_findings(run_source_scan(mixed, repo))
+        assert len(default) == 6
+        assert {r["evidence"]["verification"]["language"] for r in default} == {"python", "javascript"}
+        assert len(repo.list_findings(run_source_scan(mixed, repo, languages=SOURCE_LANGUAGES))) == 12
+        only_c = repo.list_findings(run_source_scan(mixed, repo, languages="c"))
+        assert locations(only_c) == [
+            ("native/" + name, line, rule) for name, line, rule in NATIVE_FINDINGS[:4]
+        ]
+        for wrong in (["rust"], []):
+            with pytest.raises(ValueError, match="languages"):
+                run_source_scan(NATIVE, repo, languages=wrong)
+        with pytest.raises(ValueError, match="not selected"):
+            run_source_scan(f"{NATIVE}/insecure.c", repo, languages=["python"])
+        # As in GCC, an upper-case .C file is C++.
+        upper = tmp_path / "upper"
+        upper.mkdir()
+        (upper / "tool.C").write_text("int run(const char *c) { return system(c); }\n", encoding="utf-8")
+        found = repo.list_findings(run_source_scan(upper, repo, languages=["cpp"]))
+        assert [r["evidence"]["verification"]["language"] for r in found] == ["cpp"]
+        assert repo.list_findings(run_source_scan(upper, repo, languages=["c"])) == []
+
+
+def test_c_cpp_skip_literals_declarations_members_comments_raw_strings_and_macros():
+    for name in ("safe.c", "safe.cpp"):
+        source = (Path(NATIVE) / name).read_text(encoding="utf-8")
+        assert c_patterns(source) == set(), name
+    assert c_patterns("int system(const char *c);\nFILE *popen(const char *c, const char *m);") == set()
+    assert c_patterns("obj.system(cmd); ptr->printf(msg); ns::system(cmd); my_system(cmd);") == set()
+    assert c_patterns("Runner<int>::system(cmd);\nboost::process::system(cmd);") == set()
+    assert c_patterns("#define RUN(c) system(c)\nint main(void) { return 0; }") == set()
+    glibc = "__fortify_function int\n__NTH (sprintf (char *__restrict __s, const char *__restrict __fmt, ...))\n{}"
+    assert c_patterns(glibc) == set()
+    assert c_patterns("int Foo::printf(const char *f);\nstd::system(std::string command);") == set()
+
+
+def test_c_cpp_macro_bodies_end_where_the_directive_ends():
+    # A continued string or a multiline comment keeps the directive going.
+    assert c_patterns('#define RUN(c) do { const char *s = "x\\\n"; system(c); } while (0)\nint z;') == set()
+    assert c_patterns("#define RUN(c) /* run it\n   in a shell */ system(c)\nsystem(cmd);") == {
+        (3, "command-execution")
+    }
+    assert c_patterns("/* banner\n */ #define RUN(c) system(c)\nsystem(cmd);") == {(3, "command-execution")}
+    assert c_patterns('const char *s = "abc\\\n#define X";\nsystem(cmd);') == {(3, "command-execution")}
+
+
+def test_c_cpp_flag_qualified_wrapped_and_later_format_arguments():
+    assert c_patterns("::system(cmd);\nstd::system(cmd.c_str());\n::std::system(cmd);") == {
+        (1, "command-execution"),
+        (2, "command-execution"),
+        (3, "command-execution"),
+    }
+    assert c_patterns('x = *popen(cmd, "r");\nreturn system(\n  cmd);\n(void) system(cmd);') == {
+        (1, "command-execution"),
+        (2, "command-execution"),
+        (4, "command-execution"),
+    }
+    assert c_patterns('int f(const char *c) { return ::system(c); }\nelse ::popen(c, "r");') == {
+        (1, "command-execution"),
+        (2, "command-execution"),
+    }
+    casts = (
+        "std::system(reinterpret_cast<const char *>(buf));\nprintf(user, static_cast<unsigned int>(n));\n"
+        "std::printf(fmt, std::numeric_limits<long long>::max());"
+    )
+    assert c_patterns(casts) == {(1, "command-execution"), (2, "format-string"), (3, "format-string")}
+    assert c_patterns("ok && system(cmd);\nok || system(cmd);\nif (not system(cmd)) {}") == {
+        (1, "command-execution"),
+        (2, "command-execution"),
+        (3, "command-execution"),
+    }
+    assert c_patterns('snprintf(buf, sizeof buf, fmt, x);\nsnprintf(buf, sizeof buf, "%d", x);') == {
+        (1, "format-string")
+    }
+    assert c_patterns('syslog(LOG_ERR, msg);\nsyslog(LOG_ERR, "%s", msg);\nwprintf(L"%ls", w);') == {
+        (1, "format-string")
+    }
+    assert c_patterns('printf((const char *)buf);\nprintf(tr("Hi %s"), n);\nprintf(PRIu64, n);') == {
+        (1, "format-string"),
+        (2, "format-string"),
+        (3, "format-string"),
+    }
+    assert c_patterns('system(("ls"));\nprintf(gettext("%s"), n);\nprintf(u8"%s" "\\n", n);') == set()
+
+
+def test_c_cpp_wrappers_string_macros_null_commands_and_overloads():
+    assert c_patterns("if (system(NULL)) {}\nsystem(nullptr);\nsystem(0);\nsystem((char *)NULL);") == set()
+    assert c_patterns("system(((void *)0));\nsystem((char *)cmd);") == {(2, "command-execution")}
+    assert c_patterns(
+        'fprintf(stderr, __FILE__);\n#define FMT "%" PRIu64 "\\n"\nprintf(FMT, n);\nprintf(__func__);'
+    ) == {(4, "format-string")}
+    assert c_patterns(
+        '_wsystem(_T("dir"));\n_tsystem(TEXT("dir"));\nsystem((char *)"ls");\n_wsystem(_T(cmd));'
+    ) == {(4, "command-execution")}
+    assert (
+        c_patterns(
+            'printf(PROG ": %s\\n", name);\nprintf("%" PRIu64 "\\n", n);\nprintf(__FILE__ ":%d\\n", __LINE__);'
+        )
+        == set()
+    )
+    assert c_patterns(
+        'printf(ngettext("%d file", "%d files", n), n);\nprintf(dgettext("app", "%s"), x);\n'
+        'printf(ngettext(one, "%d files", n), n);'
+    ) == {(3, "format-string")}
+    macros = (
+        '#define USAGE "usage: %s\\n"\n#if A\n#define CMD "ls"\n#else\n#define CMD \\\n  "dir"\n#endif\n'
+        '#define MIXED "x"\n#ifdef B\n#define MIXED name\n#endif\n#define CALL(x) "y"\n'
+        "printf(USAGE, argv[0]);\nsystem(CMD);\nprintf(MIXED);\nprintf(CALL);\nprintf(OTHER);"
+    )
+    assert c_patterns(macros) == {(15, "format-string"), (16, "format-string"), (17, "format-string")}
+    # v variants forward a format that a wrapper received. Wrappers are not followed.
+    assert c_patterns("vfprintf(stderr, fmt, ap);\nvprintf(fmt, ap);\nvsnprintf(buf, n, fmt, ap);") == set()
+    # A literal before the format position means another overload or a project macro.
+    assert c_patterns('swprintf(buf, L"%ls", w);\ndprintf("x %d", n);\nswprintf(buf, count, fmt, w);') == {
+        (3, "format-string")
+    }
+
+
+def test_c_cpp_unterminated_and_continued_literals_still_mask_text(tmp_path):
+    assert c_patterns('system(cmd);\nauto s = R"x(never closed\nsystem(cmd);') == {(1, "command-execution")}
+    assert c_patterns("system(cmd); /* never closed\nsystem(cmd);") == {(1, "command-execution")}
+    assert c_patterns('const char *s = "never closed\nsystem(cmd);') == {(2, "command-execution")}
+    assert c_patterns("// note \\\nsystem(cmd);\nsystem(cmd);") == {(3, "command-execution")}
+    for newline in ("\n", "\r\n"):
+        source = f'const char *s = "a\\{newline}system(cmd)";{newline}system(cmd);'
+        assert c_patterns(source) == {(3, "command-execution")}, repr(newline)
+    assert c_patterns("auto n = 1'000; printf(msg);") == {(1, "format-string")}
+    assert c_patterns("switch (c) { case'\"': system(cmd); case')': system(cmd); }") == {
+        (1, "command-execution")
+    }
+    (tmp_path / "crlf.c").write_bytes(
+        b'system(cmd); const char *s = "abc\\\r\nsecret-crlf-value"; system(cmd2);\r\n'
+    )
+    (tmp_path / "feed.c").write_bytes(b"\x0c\nint ready;\nsystem(cmd);\n")
+    with Repository(":memory:") as repo:
+        sid = run_source_scan(tmp_path, repo, languages=["c"])
+        assert evidence(repo.list_findings(sid)) == {
+            ("crlf.c", 1): 'system(cmd); const char *s = "[REDACTED]"',
+            ("crlf.c", 2): "; system(cmd2);",
+            ("feed.c", 3): "system(cmd);",
+        }
+        assert "secret-crlf" not in json.dumps(export_scan(repo, sid))
+
+
+def test_c_cpp_malformed_and_hostile_input_is_bounded_and_not_fatal(tmp_path):
+    assert c_patterns("printf(") == set()
+    assert c_patterns("printf();") == set()
+    assert c_patterns("/* unterminated comment printf(msg);") == set()
+    started = time.perf_counter()
+    for hostile in (
+        'R"(' * 20_000,
+        "/* " * 20_000,
+        '"' + '\\"' * 20_000,
+        "'" + "\\'" * 20_000,
+        "'" * 200_000,
+    ):
+        assert c_patterns(hostile) == set()
+    assert c_patterns("printf(" * 20_000) == set()
+    table = "const char *t[] = {" + "\"x\", 'y', " * 80_000 + "};\nsystem(cmd);\n"
+    (tmp_path / "table.c").write_text(table, encoding="utf-8")
+    (tmp_path / "broken.cpp").write_text(
+        'const char *s = "unterminated;\nprintf(msg;\nsystem(cmd);\n', encoding="utf-8"
+    )
+    (tmp_path / "notes.rb").write_text("system(cmd)", encoding="utf-8")
+    with Repository(":memory:") as repo:
+        sid = run_source_scan(tmp_path, repo, languages=["c", "cpp"])
+        assert repo.get_scan(sid)["status"] == "completed"
+        assert locations(repo.list_findings(sid)) == [
+            ("broken.cpp", 3, "command-execution"),
+            ("table.c", 2, "command-execution"),
+        ]
+        with pytest.raises(ValueError, match="Python, JavaScript, C or C\\+\\+"):
+            run_source_scan(tmp_path / "notes.rb", repo)
+    assert time.perf_counter() - started < 10
+
+
+def test_c_cpp_nested_calls_near_the_size_cap_stay_linear():
+    started = time.perf_counter()
+    assert c_patterns("popen(" * 142_000 + ")" * 142_000) == {(1, "command-execution")}
+    assert time.perf_counter() - started < 10
+
+
+def test_c_source_cli_language_flag_single_file_and_exit_codes(tmp_path, capsys):
+    database, output = tmp_path / "c.db", tmp_path / "c.json"
+    assert main(["--db", str(database), "source-scan", f"{NATIVE}/insecure.c", "--output", str(output)]) == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["scan"]["scan_type"] == "SAST" and payload["scan"]["status"] == "completed"
+    assert [(f["location"]["line"], f["location"]["pattern_id"]) for f in payload["findings"]] == [
+        (9, "command-execution"),
+        (14, "format-string"),
+        (15, "format-string"),
+        (20, "command-execution"),
+    ]
+    capsys.readouterr()
+    assert main(["--db", str(database), "source-scan", NATIVE]) == 2
+    assert json.loads(capsys.readouterr().out)["findings"] == 0
+    native = ["--db", str(database), "source-scan", NATIVE, "--language", "c", "--language", "cpp"]
+    assert main([*native, "--output", str(output)]) == 0
+    assert locations(json.loads(output.read_text(encoding="utf-8"))["findings"]) == NATIVE_FINDINGS
+    assert main(["--db", str(database), "source-scan", f"{NATIVE}/insecure.c", "--language", "python"]) == 1
+    with pytest.raises(SystemExit) as error:
+        main(["--db", str(database), "source-scan", NATIVE, "--language", "rust"])
+    assert error.value.code == 2

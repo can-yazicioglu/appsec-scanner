@@ -118,6 +118,40 @@ live Juice Shop/DVWA scans remain **unverified locally**. The inspected versions
 setup, target-specific gaps and fixture distinction are documented in
 `docs/targets.md` and README. No target findings were fabricated.
 
+## Unreleased C and C++ source rules, 2026-11-28
+
+Local Python 3.12.3 with Playwright Chromium. `pytest -q` → **138 passed**, 1
+skipped (the file permission test skips when run as root and runs in CI).
+`ruff check appsec tests examples` → clean. `git diff --check` → clean.
+
+`appsec source-scan tests/fixtures/native --language c --language cpp` reported six
+suspected findings: four in `insecure.c` and two in `insecure.cpp`, none in `safe.c`
+or `safe.cpp`. The fixtures are text only and were never compiled or run. Without
+`--language`, the same directory scan ends `partial` with exit code 2 and no
+findings, as it did before this change. A single C or C++ file, which earlier
+versions refused, is now scanned by its extension. The read-only dashboard served
+the scan, finding and export routes for that database over HTTP, and its export
+matched the CLI export.
+
+Python and JavaScript results are unchanged. Scans of `tests/fixtures/source`,
+`appsec`, `tests` and `examples` with the code before and after this change gave
+identical findings, statuses and exit codes, and the `tests/fixtures/source`
+findings match `sample-fixture-sast.json`, which a test now checks.
+
+False-positive check on C and C++ code from outside this repository: the 3,962 C
+and C++ files in a Linux `/usr/include` (about 52 MB, including the glibc stdio,
+stdlib and fortify declarations), the C sources of the Go 1.25.1 tree, the mypyc C
+runtime, greenlet and a Ruby C extension. The only finding was a real non-literal
+format, `sprintf(&buf[1], slave)` in X11 `Xtranslcl.c`. Symlinks and one non-UTF-8
+header were skipped and reported, as designed.
+
+Scan time stays linear in input size. 20,000 unterminated raw strings or comments
+finish in milliseconds. Through `run_source_scan`, a 1 MB file of nested `popen(`
+calls takes 2.0 s and an 800 KB C file with 160,000 literals 0.7 s (medians of
+three runs). Masking evidence literals in one pass took a 750 KB JavaScript file
+with 300,000 literals from 118 s before this change to 0.8 s, with the same finding
+and evidence.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
@@ -132,5 +166,10 @@ setup, target-specific gaps and fixture distinction are documented in
 * SAST is lightweight pattern review, not full parsing for JavaScript, data flow,
   dependency scanning or proof of exploitability. Redaction minimizes evidence,
   not a general DLP guarantee.
+* C and C++ rules are lexical. Directory scans read them only with `--language`,
+  and a single C or C++ file is scanned by its extension. There is no
+  preprocessing, include resolution or type information. Only string macros
+  defined in the same file are resolved, and memory-safety functions are not yet
+  covered.
 * Dashboard is a local read-only companion, without user accounts or scan launch.
   PortSwigger integration is deferred beyond v0.4.

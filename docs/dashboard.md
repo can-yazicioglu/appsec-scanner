@@ -100,10 +100,12 @@ not results attributed to Juice Shop or DVWA. They exercise persisted DAST/SAST
 records, malicious evidence, all scan states and unavailable fields. Tests cover
 filter/export consistency, persistence across restarts, read-only access,
 invalid identifiers, redaction, escaped payloads, safe headers and absence of
-write routes. Two tests render actual scanner output instead of fixtures: the
-IDOR check run against the controlled lab (expected versus observed access) and
+write routes. Three tests render actual scanner output instead of fixtures: the
+IDOR check run against the controlled lab (expected versus observed access),
 `appsec source-scan tests/fixtures/source` (file/line locations, manual review,
-masked literals, and a download identical to the CLI export).
+masked literals, and a download identical to the CLI export) and
+`appsec source-scan tests/fixtures/native --language c --language cpp` (C and C++
+findings shown as suspected, with masked literals).
 
 Visual QA used local Chromium at 1440×1100 and 390×844 for history, scan and
 finding views. It verified a filter interaction and export-link selection,
