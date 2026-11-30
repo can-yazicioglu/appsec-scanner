@@ -17,6 +17,8 @@ SECRET_NAME = re.compile(
 JS_LEX = re.compile(
     r"""(?P<string>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"""
 )
+# Python counts CRLF and a lone CR as line ends, besides LF.
+PYTHON_LINE_END = re.compile(r"\r\n?")
 JS_SECRET = re.compile(
     r"""(?:\b(?:const|let|var)\s+)?["']?(?P<name>[A-Za-z_$][\w$]*)["']?\s*[:=]\s*(?P<literal>"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|`(?:\\.|[^`\\])+`)"""
 )
@@ -182,19 +184,22 @@ def blank(value):
     return "".join("\n" if c == "\n" else " " for c in value)
 
 
-def safe_source_lines(text, python, lexer=JS_LEX, newline_only=False):
+def safe_source_lines(text, python, lexer=JS_LEX):
     """Mask complete string spans before selecting lines, including multiline literals.
 
-    newline_only splits on "\\n" alone, matching line numbers counted from newlines.
+    Lines end at "\\n" alone, as the JavaScript and C rules count them. Python text has
+    its CRLF and CR line ends turned into "\\n" first, because the Python parser counts
+    those too. Form feeds and Unicode line separators such as U+2028 never end a line,
+    so each line and its masks match the line numbers that the rules report.
     """
-    offsets, cursor = [], 0
-    for line in text.splitlines(keepends=True):
-        offsets.append(cursor)
-        cursor += len(line)
-    offsets.append(cursor)
     spans = []
     if python:
-        lines = text.splitlines(keepends=True)
+        text = PYTHON_LINE_END.sub("\n", text)
+        lines = text.split("\n")
+        offsets, cursor = [], 0
+        for line in lines:
+            offsets.append(cursor)
+            cursor += len(line) + 1
         for node in ast.walk(ast.parse(text)):
             if isinstance(node, ast.JoinedStr) or (
                 isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes))
@@ -226,8 +231,7 @@ def safe_source_lines(text, python, lexer=JS_LEX, newline_only=False):
         pieces += (text[cursor:start], '"[REDACTED]"' + "\n" * text.count("\n", start, end))
         cursor = end
     pieces.append(text[cursor:])
-    masked = "".join(pieces)
-    return masked.split("\n") if newline_only else masked.splitlines()
+    return "".join(pieces).split("\n")
 
 
 def literal_secret(value):
@@ -602,9 +606,7 @@ def run_source_scan(
                     patterns = javascript_patterns(text)
                 else:
                     patterns = c_patterns(text)
-                lines = safe_source_lines(
-                    text, language == "python", C_LEX if native else JS_LEX, newline_only=native
-                )
+                lines = safe_source_lines(text, language == "python", C_LEX if native else JS_LEX)
                 # Gather snippets only after matching. Literals and comments are masked.
                 for line, rule in sorted(patterns):
                     title, severity, category, name, explanation, remediation = RULES[rule]

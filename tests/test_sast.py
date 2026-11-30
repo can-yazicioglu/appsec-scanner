@@ -110,6 +110,65 @@ def test_python_js_evidence_matches_published_sample():
     assert by_location(results) == by_location(sample["findings"])
 
 
+# str.splitlines() ends a line at each of these, but the Python and JavaScript rules do not.
+LINE_SEPARATORS = "\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+def test_python_js_evidence_quotes_the_reported_line_with_its_masks(tmp_path):
+    for index, separator in enumerate(LINE_SEPARATORS):
+        (tmp_path / f"comment{index}.py").write_text(
+            f'# note{separator}more\napi_key = "first-{index}-0123456789abcdef-private-segment"\n'
+            'token = "second-private-segment"\n',
+            encoding="utf-8",
+        )
+        (tmp_path / f"docstring{index}.py").write_text(
+            f'"""Notes{separator}more notes."""\npassword = "third-private-segment"\nquery = "SELECT " + user\n',
+            encoding="utf-8",
+        )
+        (tmp_path / f"code{index}.js").write_text(
+            f'const a = 1;{separator}const b = 2;\nconst password = "fourth-private-segment";\neval(input);\n',
+            encoding="utf-8",
+        )
+    (tmp_path / "pagebreak.py").write_text(
+        'import os\n\x0c\napi_key = "fifth-0123456789abcdef-private-segment"\ntoken = "sixth-private-segment"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "endings.py").write_bytes(
+        b'a = 1  # note\rpassword = "seventh-private-segment"\r\neval(user)  # done\rquery = "SELECT " + user\n'
+    )
+    (tmp_path / "endings.js").write_bytes(b'const a = "\xe2\x80\xa8";\r\neval(input);\r\n')
+    # A lone CR ends a Python line, also inside a string, but not a line of the JavaScript rules.
+    (tmp_path / "literal.py").write_bytes(b'eval("""a\r\nb\rc""")\r\npassword = "eighth-private-segment"\r\n')
+    (tmp_path / "carriage.js").write_bytes(
+        b'const a = 1;\rconst password = "ninth-private-segment";\neval(input);\n'
+    )
+    expected = {
+        ("pagebreak.py", 3): 'api_key = "[REDACTED]"',
+        ("pagebreak.py", 4): 'token = "[REDACTED]"',
+        ("endings.py", 2): 'password = "[REDACTED]"',
+        ("endings.py", 3): 'eval(user)  "[REDACTED]"',
+        ("endings.py", 4): 'query = "[REDACTED]" + user',
+        ("endings.js", 2): "eval(input);",
+        ("literal.py", 1): 'eval("[REDACTED]"',
+        ("literal.py", 4): 'password = "[REDACTED]"',
+        ("carriage.js", 1): 'const a = 1;\rconst password = "[REDACTED]";',
+        ("carriage.js", 2): "eval(input);",
+    }
+    for index in range(len(LINE_SEPARATORS)):
+        expected[(f"comment{index}.py", 2)] = 'api_key = "[REDACTED]"'
+        expected[(f"comment{index}.py", 3)] = 'token = "[REDACTED]"'
+        expected[(f"docstring{index}.py", 2)] = 'password = "[REDACTED]"'
+        expected[(f"docstring{index}.py", 3)] = 'query = "[REDACTED]" + user'
+        expected[(f"code{index}.js", 2)] = 'const password = "[REDACTED]";'
+        expected[(f"code{index}.js", 3)] = "eval(input);"
+    with Repository(tmp_path / "store.db") as repo:
+        sid = run_source_scan(tmp_path, repo)
+        assert repo.get_scan(sid)["status"] == "completed"
+        assert evidence(repo.list_findings(sid)) == expected
+        assert "private-segment" not in json.dumps(export_scan(repo, sid))
+    assert b"private-segment" not in (tmp_path / "store.db").read_bytes()
+
+
 def test_source_cli_export_and_dashboard(tmp_path):
     from appsec.dashboard import create_app
 

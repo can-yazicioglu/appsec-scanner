@@ -193,11 +193,14 @@ obfuscation, unusual syntax and cross-file flows can be missed; fixtures and
 constant expressions may be false positives. Source is never imported/executed.
 
 Locations are source-relative paths and one-based lines. Quoted source literals
-are masked before evidence is stored, including multiline literals. Symlinks
-are skipped; `.git`, `.venv`, `venv`, `node_modules`, build directories and Python
-caches are excluded. Default bounds: 500 files, 1 MB/file, 10 MB total; CLI flags
-can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`, and the C and
-C++ extensions listed below. Parse/read errors and reached limits produce
+are masked before evidence is stored, including multiline literals. Evidence
+quotes the reported line. Lines end at LF or CRLF, and in Python also at a lone
+CR, as Python counts them. Form feeds and Unicode line separators such as U+2028
+do not end a line, so they do not move evidence or its masks to another line.
+Symlinks are skipped; `.git`, `.venv`, `venv`, `node_modules`, build directories
+and Python caches are excluded. Default bounds: 500 files, 1 MB/file, 10 MB total;
+CLI flags can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`, and
+the C and C++ extensions listed below. Parse/read errors and reached limits produce
 failed/partial status. UTF-8 source only.
 
 ### C and C++ (unreleased)
@@ -249,10 +252,9 @@ conditional expression is reported even when both choices are literals. An
 identifier directly before the name, alone or followed by `*` or `&`, reads as a
 return type, so a statement macro without a semicolon or an expression such as
 `mask & system(cmd)` hides that call. Inside a class, a call of a member function
-named `system` or `printf` without `this->` is reported. Evidence lines are split on
-newlines only, so form feeds do not shift them. Memory-safety functions such as
-`gets` and `strcpy` are not covered yet. The fixtures in `tests/fixtures/native` are
-text only and are never built.
+named `system` or `printf` without `this->` is reported. Memory-safety functions
+such as `gets` and `strcpy` are not covered yet. The fixtures in
+`tests/fixtures/native` are text only and are never built.
 
 ## Reproduce the portfolio demo
 
