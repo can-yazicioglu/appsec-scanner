@@ -152,6 +152,50 @@ three runs). Masking evidence literals in one pass took a 750 KB JavaScript file
 with 300,000 literals from 118 s before this change to 0.8 s, with the same finding
 and evidence.
 
+## Unreleased source-scan evidence and decoding fixes, 2026-11-30
+
+Local Python 3.12.3 and 3.11.18 with Playwright Chromium. `pytest -q` → **141
+passed**, 1 skipped on both (the file permission test skips as root). `ruff check
+appsec tests examples` → clean. `git diff --check` → clean.
+
+Before this change, a vertical tab, form feed, U+001C to U+001E, U+0085, U+2028 or
+U+2029 ended a line when evidence was cut from a Python or JavaScript file, but not
+when the rules counted lines, and the same was true of a lone CR in JavaScript. In
+Python such a character anywhere above a finding, even inside a docstring or
+comment, also moved the literal masks, and a lone CR moved the comment masks. With
+the code before the change, the separator, form feed and line ending files of the
+new regression test, apart from the one that stops the scan, gave 45 of their 56
+findings the wrong evidence, and 25 of those showed part of a quoted secret or SQL
+string. A form feed line before two
+secrets put the tail of the first secret into the evidence of the second, and it
+was stored in the SQLite database and the JSON export. A lone CR inside a multiline
+Python string moved the evidence of every later line by one, and a finding on the
+last line then stopped the scan with an uncaught `IndexError`. The CLI printed a
+traceback and exited 1, and the database kept the scan as `completed` with one of
+its two findings. A Python file that starts with a UTF-8 byte order mark failed
+with `SyntaxError`, so `appsec source-scan` on that file ended `failed` with exit
+code 2, and in a C file with a mark a `#define` on the first line was read as code.
+
+With the change, these files give their findings with evidence from the reported
+line and no literal text, the scans exit 0, and the first-line directives give no
+findings, as they do without a mark. Files that are not UTF-8, or not valid Python
+after the mark, still fail with the type of error only. A scan that stops on any
+other exception is now recorded as `partial` or `failed` with the exception type,
+which a test checks by making one file raise.
+
+Unchanged results: scans of `tests/fixtures/source`, `appsec`, `tests`, `examples`,
+the 1,364 Python and JavaScript files of the installed dependencies, and 15 distinct
+JavaScript and Python files from the test machine that contain these characters
+gave identical findings, evidence, statuses and errors before and after. The two
+Python files among them have no findings, and in the JavaScript files every such
+character above a finding sits inside a literal, which was already masked. With
+`--language c --language cpp`, `/usr/include` (where no file starts with a byte
+order mark) and `tests/fixtures/native` also gave identical results. A separate
+script read each reported line back from disk, with Python's universal newline
+reader for Python files and an LF split for JavaScript and C, and found every
+evidence fragment on its line. Masking a 1.2 MB Python file took 753 ms before and
+763 ms after, and a 1.1 MB JavaScript file 72 ms and 69 ms (medians of five runs).
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
