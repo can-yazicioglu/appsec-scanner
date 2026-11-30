@@ -200,8 +200,9 @@ do not end a line, so they do not move evidence or its masks to another line.
 Symlinks are skipped; `.git`, `.venv`, `venv`, `node_modules`, build directories
 and Python caches are excluded. Default bounds: 500 files, 1 MB/file, 10 MB total;
 CLI flags can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`, and
-the C and C++ extensions listed below. Parse/read errors and reached limits produce
-failed/partial status. UTF-8 source only, with or without a byte order mark.
+the C and C++ extensions listed below. Parse/read errors, unexpected internal errors
+and reached limits produce failed/partial status. UTF-8 source only, with or without
+a byte order mark.
 
 ### C and C++ (unreleased)
 

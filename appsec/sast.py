@@ -661,6 +661,9 @@ def run_source_scan(
         errors.append("Source scan interrupted by operator.")
     except OSError as exc:
         errors.append(f"Source traversal failed: {type(exc).__name__}")
+    except Exception as exc:
+        # Record the stop instead of a completed scan. The message can quote source text.
+        errors.append(f"Source scan stopped by an unexpected {type(exc).__name__}; source detail withheld.")
     finally:
         status = (
             ("partial" if scanned else "failed") if errors else ("partial" if limitations else "completed")

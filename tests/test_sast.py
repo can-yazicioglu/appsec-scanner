@@ -9,7 +9,7 @@ from appsec.cli import main
 from appsec.exporter import export_scan
 from appsec.models import normalize_finding
 from appsec.repository import Repository
-from appsec.sast import SOURCE_LANGUAGES, c_patterns, javascript_patterns, run_source_scan
+from appsec.sast import SOURCE_LANGUAGES, c_patterns, javascript_patterns, python_patterns, run_source_scan
 
 
 def test_python_js_rules_suspected_and_source_relative(tmp_path):
@@ -59,6 +59,9 @@ def test_parse_errors_and_bounds_are_not_clean(tmp_path):
     with Repository(":memory:") as repo:
         sid = run_source_scan(tmp_path, repo)
         assert repo.get_scan(sid)["status"] == "failed"
+        assert repo.get_scan(sid)["errors"] == [
+            "Cannot analyze broken.py: SyntaxError; source detail withheld."
+        ]
         assert "sensitive-syntax-error" not in json.dumps(export_scan(repo, sid))
         sid = run_source_scan(tmp_path, repo, max_file_bytes=2)
         assert repo.get_scan(sid)["status"] == "partial"
@@ -191,6 +194,29 @@ def test_sources_with_a_utf8_byte_order_mark_are_scanned(tmp_path, capsys):
     database = str(tmp_path / "cli.db")
     assert main(["--db", database, "source-scan", str(tmp_path / "marked.py")]) == 0
     assert json.loads(capsys.readouterr().out)["findings"] == 2
+
+
+def test_unexpected_error_stops_the_source_scan_without_completing_it(tmp_path, monkeypatch, capsys):
+    for name, text in (("a.py", "eval(user)\n"), ("b.py", "eval(user)  # stop\n"), ("c.py", "eval(user)\n")):
+        (tmp_path / name).write_text(text, encoding="utf-8")
+
+    def patterns(text):
+        if "stop" in text:
+            raise RuntimeError("eleventh-private-segment")
+        return python_patterns(text)
+
+    monkeypatch.setattr("appsec.sast.python_patterns", patterns)
+    with Repository(":memory:") as repo:
+        sid = run_source_scan(tmp_path, repo)
+        scan = repo.get_scan(sid)
+        assert scan["status"] == "partial"
+        assert scan["errors"] == [
+            "Source scan stopped by an unexpected RuntimeError; source detail withheld."
+        ]
+        assert [r["location"]["file_path"] for r in repo.list_findings(sid)] == ["a.py"]
+        assert "private-segment" not in json.dumps(export_scan(repo, sid))
+    assert main(["--db", str(tmp_path / "cli.db"), "source-scan", str(tmp_path)]) == 2
+    assert json.loads(capsys.readouterr().out)["status"] == "partial"
 
 
 def test_source_cli_export_and_dashboard(tmp_path):
