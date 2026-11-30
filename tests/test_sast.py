@@ -169,6 +169,30 @@ def test_python_js_evidence_quotes_the_reported_line_with_its_masks(tmp_path):
     assert b"private-segment" not in (tmp_path / "store.db").read_bytes()
 
 
+def test_sources_with_a_utf8_byte_order_mark_are_scanned(tmp_path, capsys):
+    bom = b"\xef\xbb\xbf"
+    (tmp_path / "marked.py").write_bytes(bom + b'eval(user)\npassword = "tenth-private-segment"\n')
+    (tmp_path / "marked.js").write_bytes(bom + b"eval(input);\n")
+    (tmp_path / "marked.c").write_bytes(bom + b"int run(void) { return system(cmd); }\n")
+    # A directive on the first line is still a directive: a macro body and a string macro.
+    (tmp_path / "macro.c").write_bytes(bom + b"#define RUN(x) system(x)\n")
+    (tmp_path / "format.c").write_bytes(
+        bom + b'#define FMT "%d\\n"\nint show(int n) { return printf(FMT, n); }\n'
+    )
+    with Repository(":memory:") as repo:
+        sid = run_source_scan(tmp_path, repo, languages=["python", "javascript", "c"])
+        assert repo.get_scan(sid)["status"] == "completed"
+        assert evidence(repo.list_findings(sid)) == {
+            ("marked.py", 1): "eval(user)",
+            ("marked.py", 2): 'password = "[REDACTED]"',
+            ("marked.js", 1): "eval(input);",
+            ("marked.c", 1): "int run(void) { return system(cmd); }",
+        }
+    database = str(tmp_path / "cli.db")
+    assert main(["--db", database, "source-scan", str(tmp_path / "marked.py")]) == 0
+    assert json.loads(capsys.readouterr().out)["findings"] == 2
+
+
 def test_source_cli_export_and_dashboard(tmp_path):
     from appsec.dashboard import create_app
 

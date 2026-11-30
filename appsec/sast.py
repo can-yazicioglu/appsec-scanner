@@ -597,7 +597,8 @@ def run_source_scan(
                 if total > max_total_bytes:
                     limitations.append("Source total byte limit reached.")
                     break
-                text = raw.decode("utf-8")
+                # A UTF-8 byte order mark is not source text, and ast.parse rejects it.
+                text = raw.decode("utf-8-sig")
                 language = source_language(path)
                 native = language in ("c", "cpp")
                 if language == "python":
