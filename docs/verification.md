@@ -196,6 +196,60 @@ reader for Python files and an LF split for JavaScript and C, and found every
 evidence fragment on its line. Masking a 1.2 MB Python file took 753 ms before and
 763 ms after, and a 1.1 MB JavaScript file 72 ms and 69 ms (medians of five runs).
 
+## Unreleased C and C++ memory-safety rules, 2026-12-03
+
+Local Python 3.13.18, 3.12.3 and 3.11.18 with Playwright Chromium. `pytest -q` →
+**146 passed**, 1 skipped on each (the file permission test skips as root). `ruff
+check appsec tests examples` → clean. `git diff --check` → clean. With the
+`appsec/sast.py` of main, 9 of the 28 tests in `tests/test_sast.py` and
+`tests/test_dashboard_sast.py` failed: the five new rule tests, the three tests that
+read the extended fixtures and the dashboard test.
+
+`appsec source-scan tests/fixtures/native --language c --language cpp` reported 15
+suspected findings with exit code 0: ten in `insecure.c` and five in `insecure.cpp`,
+three for each rule, and none in `safe.c` or `safe.cpp`. `insecure.c` alone gave its
+ten. The same file with `--language python` was refused with exit code 1, and the
+directory without `--language` still ended `partial` with exit code 2 and no
+findings. The dashboard served the scan, a page filtered to two check IDs, a finding
+and the export over HTTP. The export matched the CLI export, and no page showed
+fixture literal text.
+
+Unchanged results: with the code before and after this change, `command-execution`
+and `format-string` gave identical findings in each of 16,050 C and C++ files. They
+are BusyBox (371fe9f), Git (566b699), Lua (361c090) and OpenSSH portable (7eb0ba1),
+the Juliet 1.3 test cases for CWE-242 and part of CWE-134 and CWE-78, a Linux
+`/usr/include`, the C sources of Go 1.24.7, the native fixtures, and the mypyc C
+runtime, installed packages, `/opt` and `/usr/share` of the test machine. Python and
+JavaScript results for `tests/fixtures/source`, `appsec`, `tests` and `examples` were
+identical too.
+
+New findings in that code: BusyBox 123 copies, 109 writes and 7 reads, Git 12 copies
+(Windows `wcscpy` calls and a test helper, since Git bans `strcpy` and `sprintf`), Lua
+3 copies and 6 writes, OpenSSH 3 reads, `/usr/include` 12 copies and 11 writes (X11
+transport code and an inline function that copies password fields into one buffer), Go
+1 copy in test data, and the QuickJS sources under `/opt` 4 writes. The 18 Juliet
+CWE-242 files gave 18 `gets` findings, all in the bad functions and none in the good
+functions that use `fgets`. Each of the 10 read findings outside Juliet was checked by
+hand. Each has a `%s` or `%[` without a width, and the 3 in OpenSSH write into a
+buffer allocated to the length of the input, which the rule cannot see. Of the 109
+BusyBox writes, 47 have a `%s` without a precision, 42 a format the rule cannot read,
+such as one with a header macro like `OFF_FMT`, a format variable or a translation,
+16 a width or precision taken from an argument, as in `%.*s` with `IFNAMSIZ`, 2 both,
+and 2 a `%f`.
+
+Scan time: over the BusyBox and Git C sources (1,740 files, 20.1 MB) `c_patterns` took
+6.0 to 6.2 s before this change and 5.8 to 6.5 s after it, in four alternating rounds
+of three runs, so the difference is within the noise of the test machine. The first
+version took 7.78 s against 5.68 s, because more names made the call regex slower. A
+call regex that starts with a word boundary instead of a lookbehind gives identical
+results at the old speed. Through the CLI, BusyBox (750 C and C++ files) took 6.0 to
+6.6 s and ended `partial`, because one file is not UTF-8. The test with hostile
+formats (50,000 literals, 200,000 percent signs, a 100,000 digit width or hex escape,
+100,000 scansets, 20,000 unclosed `\N{`, `\x{` and `\o{` escapes each and 20,000
+translation choices) takes about 1.3 s. Its `\N{` case takes 0.06 s. Without the
+length limit on `\N{` names it took 12 s, and the test fails on its 2 s limit for that
+case.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
@@ -213,7 +267,8 @@ evidence fragment on its line. Masking a 1.2 MB Python file took 753 ms before a
 * C and C++ rules are lexical. Directory scans read them only with `--language`,
   and a single C or C++ file is scanned by its extension. There is no
   preprocessing, include resolution or type information. Only string macros
-  defined in the same file are resolved, and memory-safety functions are not yet
-  covered.
+  defined in the same file count as literal, and the write and read rules do not
+  read a format through such a macro. The buffer size rules know no buffer sizes,
+  so a buffer sized for its input is still reported.
 * Dashboard is a local read-only companion, without user accounts or scan launch.
   PortSwigger integration is deferred beyond v0.4.
