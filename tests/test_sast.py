@@ -235,13 +235,23 @@ def test_source_cli_export_and_dashboard(tmp_path):
 
 NATIVE = "tests/fixtures/native"
 NATIVE_FINDINGS = [
-    ("insecure.c", 9, "command-execution"),
-    ("insecure.c", 14, "format-string"),
-    ("insecure.c", 15, "format-string"),
-    ("insecure.c", 20, "command-execution"),
-    ("insecure.cpp", 9, "format-string"),
-    ("insecure.cpp", 10, "command-execution"),
+    ("insecure.c", 11, "command-execution"),
+    ("insecure.c", 16, "format-string"),
+    ("insecure.c", 17, "format-string"),
+    ("insecure.c", 22, "command-execution"),
+    ("insecure.c", 28, "unbounded-copy"),
+    ("insecure.c", 29, "unbounded-copy"),
+    ("insecure.c", 30, "unbounded-write"),
+    ("insecure.c", 35, "unbounded-write"),
+    ("insecure.c", 41, "unbounded-read"),
+    ("insecure.c", 42, "unbounded-read"),
+    ("insecure.cpp", 10, "format-string"),
+    ("insecure.cpp", 11, "command-execution"),
+    ("insecure.cpp", 17, "unbounded-copy"),
+    ("insecure.cpp", 18, "unbounded-write"),
+    ("insecure.cpp", 19, "unbounded-read"),
 ]
+NATIVE_C_FINDINGS = [finding for finding in NATIVE_FINDINGS if finding[0] == "insecure.c"]
 
 
 def locations(results):
@@ -260,7 +270,13 @@ def test_c_cpp_rules_report_exact_suspected_injection_findings(tmp_path):
         assert repo.get_scan(sid)["status"] == "completed"
         results = repo.list_findings(sid)
         assert locations(results) == NATIVE_FINDINGS
-        assert {r["check_id"] for r in results} == {"sast.command-execution", "sast.format-string"}
+        assert {r["check_id"] for r in results} == {
+            "sast.command-execution",
+            "sast.format-string",
+            "sast.unbounded-copy",
+            "sast.unbounded-write",
+            "sast.unbounded-read",
+        }
         assert all(r["confidence"] == "suspected" and r["severity"] == "high" for r in results)
         assert all(
             r["owasp"] == {"edition": "2021", "category": "A03:2021", "name": "Injection"} for r in results
@@ -269,8 +285,14 @@ def test_c_cpp_rules_report_exact_suspected_injection_findings(tmp_path):
         assert languages == {"insecure.c": "c", "insecure.cpp": "cpp"}
         assert all(r["evidence"]["verification"]["executed"] is False for r in results)
         sources = evidence(results)
-        assert sources[("insecure.c", 20)] == 'return popen(directory, "[REDACTED]");'
-        assert sources[("insecure.cpp", 10)] == 'std::system(("[REDACTED]" + entry).c_str());'
+        assert sources[("insecure.c", 22)] == 'return popen(directory, "[REDACTED]");'
+        assert sources[("insecure.c", 30)] == 'sprintf(greeting, "[REDACTED]", user_name);'
+        assert sources[("insecure.cpp", 11)] == 'std::system(("[REDACTED]" + entry).c_str());'
+        assert sources[("insecure.cpp", 19)] == 'std::sscanf(entry.c_str(), "[REDACTED]", name);'
+        titles = {r["location"]["pattern_id"]: r["title"] for r in results}
+        assert titles["unbounded-copy"] == "String copy without a size limit"
+        assert titles["unbounded-write"] == "Formatted write without a size limit"
+        assert titles["unbounded-read"] == "Input read without a size limit"
         assert "fixture-archive" not in json.dumps(export_scan(repo, sid))
     assert b"fixture-archive" not in (tmp_path / "native.db").read_bytes()
 
@@ -286,11 +308,10 @@ def test_directory_scans_read_c_cpp_only_when_selected(tmp_path):
         default = repo.list_findings(run_source_scan(mixed, repo))
         assert len(default) == 6
         assert {r["evidence"]["verification"]["language"] for r in default} == {"python", "javascript"}
-        assert len(repo.list_findings(run_source_scan(mixed, repo, languages=SOURCE_LANGUAGES))) == 12
+        everything = repo.list_findings(run_source_scan(mixed, repo, languages=SOURCE_LANGUAGES))
+        assert len(everything) == 6 + len(NATIVE_FINDINGS)
         only_c = repo.list_findings(run_source_scan(mixed, repo, languages="c"))
-        assert locations(only_c) == [
-            ("native/" + name, line, rule) for name, line, rule in NATIVE_FINDINGS[:4]
-        ]
+        assert locations(only_c) == [("native/" + name, line, rule) for name, line, rule in NATIVE_C_FINDINGS]
         for wrong in (["rust"], []):
             with pytest.raises(ValueError, match="languages"):
                 run_source_scan(NATIVE, repo, languages=wrong)
@@ -400,6 +421,240 @@ def test_c_cpp_wrappers_string_macros_null_commands_and_overloads():
     }
 
 
+def rules_by_line(source):
+    found = {}
+    for line, rule in c_patterns(source):
+        found.setdefault(line, set()).add(rule)
+    return found
+
+
+def test_c_cpp_unbounded_copy_reports_strings_without_a_fixed_length():
+    source = (
+        "strcpy(name, user);\n"
+        'strcat(path, "/");\n'
+        "std::strcpy(buffer, text.c_str());\n"
+        'wcscpy(wide, L"fixed");\n'
+        'end = stpcpy(stpcpy(buffer, directory), "/");\n'
+        'strcpy(buffer, PROG ": ");\n'
+        # A translation can be longer than its original. N_ only marks a literal for
+        # translation and TEXT and _T only make it wide, so they keep its length.
+        'strcpy(buffer, _("Saved"));\n'
+        '_tcscpy(buffer, _T("fixed"));\n'
+        "lstrcatW(buffer, name);\n"
+        'strcpy(buffer, done ? "yes" : "no");\n'
+        'strcpy(buffer, N_("Saved"));\n'
+    )
+    assert c_patterns(source) == {
+        (1, "unbounded-copy"),
+        (3, "unbounded-copy"),
+        (5, "unbounded-copy"),
+        (7, "unbounded-copy"),
+        (9, "unbounded-copy"),
+        (10, "unbounded-copy"),
+    }
+    macros = (
+        '#define GREETING "hello"\n#define SAVED _("Saved")\n#define WIDE _T("w")\n#define MARKED N_("m")\n'
+        "strcpy(buffer, GREETING);\nstrcpy(buffer, SAVED);\n_tcscpy(buffer, WIDE);\nstrcpy(buffer, __FILE__);\n"
+        "strcpy(buffer, MARKED);"
+    )
+    assert c_patterns(macros) == {(6, "unbounded-copy")}
+    assert (
+        c_patterns(
+            "char *strcpy(char *dest, const char *src);\nobj.strcpy(a, b); ptr->strcat(a, b);\n"
+            'str::strcpy(a, b);\nstrcpy(a, b, sizeof a);\nstrcpy("x", name);\n#define COPY(a, b) strcpy(a, b)'
+        )
+        == set()
+    )
+
+
+def test_c_cpp_unbounded_write_reports_formats_that_can_print_any_length():
+    reported = (
+        'sprintf(buf, "%s", name);',
+        'sprintf(buf, "%-20s|", name);',
+        'sprintf(buf, "%.*s", n, name);',
+        'sprintf(buf, "%*d", width, n);',
+        'sprintf(buf, "%.2f", ratio);',
+        'sprintf(buf, "%ls", wide);',
+        'sprintf(buf, "%1$s", name);',
+        'sprintf(buf, "%m");',
+        'sprintf(buf, "%\\x73", name);',
+        'sprintf(buf, "%" "s", name);',
+        'sprintf(buf, "%" OFF_FMT "u", n);',
+        'sprintf(buf, done ? "%d" : "%u", n);',
+        'sprintf(buf, "100%");',
+        "vsprintf(buf, format, args);",
+        'std::sprintf(buf, ngettext("%d file", "%s files", n), n);',
+        'wsprintfW(buf, L"%s", name);',
+        '_stprintf(buf, _T("%s"), name);',
+        # A translation can be longer than its original, as for copies, also inside
+        # parentheses or another wrapper.
+        'sprintf(buf, _("%d files"), n);',
+        'sprintf(buf, ngettext("%d file", "%d files", n), n);',
+        'sprintf(buf, (_("%d files")), n);',
+        'sprintf(buf, _T(_("%d")), n);',
+        # MSVC prints a counted string of any length for %Z, and a digit from another
+        # script is not a precision.
+        'sprintf(buf, "%Z%d", &text, n);',
+        'sprintf(buf, "%.\u0663s", name);',
+        # GCC keeps the low bits of an escape that is too large for the literal.
+        'std::sprintf(buf, "\\x{125}s", name);',
+        'sprintf(buf, "\\o{445}s", name);',
+        'sprintf(buf, "\\x00000125s", name);',
+        'sprintf(buf, u"\\x{10025}s", name);',
+        'sprintf(buf, "\\x000000025s", name);',
+        'sprintf(buf, "\\x{25}s", name);',
+        'sprintf(buf, "\\o{45}s", name);',
+        'sprintf(buf, "\\u{25}s", name);',
+        'sprintf(buf, "\\N{PERCENT SIGN}s", name);',
+    )
+    bounded = (
+        'sprintf(buf, "%d-%u %c %p %x %%", a, b, c, d, e);',
+        'sprintf(buf, "%.32s", name);',
+        'sprintf(buf, "%.s", name);',
+        'sprintf(buf, "%2$.8s %1$05d", n, name);',
+        'sprintf(buf, "%" PRIu64 "\\n", n);',
+        'sprintf(buf, "%08" PRIx32, n);',
+        'sprintf(buf, "%e %g %a %I64d %lld %zu", x, y, z, a, b, c);',
+        'sprintf(buf, "%08I64X %5Iu %w32d %wf32d %He %De %DDe", a, b, c, d, e, f, g);',
+        'sprintf(buf, N_("%d files"), n);',
+        '_stprintf(buf, _T("%d"), n);',
+        'sprintf(buf, U"\\x{10025}s", name);',
+        # The function reads the joined format up to its first null character.
+        'sprintf(buf, "%d\\0%s", n, name);',
+        'sprintf(buf, _T("%d\\0") _T("%s"), n, name);',
+        'sprintf(buf, (const char *)"%d", n);',
+        'sprintf(buf, ("%d"), n);',
+        'sprintf(buf, R"(%d)", n);',
+        'sprintf(buf, "%\\\n.8s", name);',
+        'sprintf(buf, R"x(%d\n%u)x", a, b);',
+        'sprintf(buf, "%%s");',
+        'sprintf(buf, "%\\045s");',
+        'sprintf("%s", name);',
+        "sprintf(buf, NULL);",
+        'snprintf(buf, sizeof buf, "%s", name);',
+        "int sprintf(char *s, const char *format, ...);",
+        'out.sprintf(buf, "%s", name);',
+    )
+    for source in reported:
+        assert "unbounded-write" in rules_by_line(source).get(1, set()), source
+    for source in bounded:
+        assert c_patterns(source) == set(), source
+    # A format that is not a literal is also a format-string finding, except in vsprintf,
+    # which forwards the format of its caller.
+    assert c_patterns("sprintf(buf, fmt, x);\nvsprintf(buf, fmt, ap);") == {
+        (1, "format-string"),
+        (1, "unbounded-write"),
+        (2, "unbounded-write"),
+    }
+
+
+def test_c_cpp_unbounded_read_reports_gets_and_string_conversions_without_a_width():
+    reported = (
+        "gets(line);",
+        "if (std::gets(line)) {}",
+        "_getws(wide);",
+        'scanf("%s", name);',
+        'scanf("%0s", name);',
+        'scanf("%[^\\n]", line);',
+        'scanf("%[]x]", set);',
+        'scanf("%ls", wide);',
+        'sscanf(line, "%d %s", &n, word);',
+        'fscanf(input, "%*d %S", wide);',
+        'swscanf(text, L"%ls", out);',
+        '_tscanf(_T("%s"), name);',
+        'sscanf(line, "%2$s %1$d", &n, word);',
+        'scanf("%\'s", name);',
+        'scanf("%I\'s", name);',
+        'sscanf(line, "\\x{25}s", word);',
+        'sscanf(line, "%\\N{LATIN SMALL LETTER S}", word);',
+        'scanf("%ws %hs", wide, name);',
+        # Translators keep the conversions of a format, so the original is read, also
+        # inside parentheses.
+        'sscanf(line, _("%d %s"), &n, word);',
+        'sscanf(line, (_("%s")), word);',
+        'sscanf(line, N_("%s"), word);',
+    )
+    bounded = (
+        "fgets(line, sizeof line, stdin);",
+        "gets_s(line, sizeof line);",
+        'scanf("%63s", name);',
+        'scanf("%*s %d", &n);',
+        'scanf("%ms", &copy);',
+        'scanf("%m[a-z]", &copy);',
+        'scanf("%20[^\\n]", line);',
+        'scanf("%c %5c %as", &c, five, &x);',
+        'fscanf(input, "%" SCNu64, &n);',
+        'scanf("%" STR(LEN) "s", name);',
+        "scanf(format, name);",
+        'sscanf("1 abc", "%d %s", &n, word);',
+        "reader.gets(line);",
+        "gets();\ngets(line, size);",
+        "char *gets(char *s);\nint sscanf(const char *s, const char *format, ...);",
+        'vsscanf(line, "%s", args);',
+        'scanf(done ? "%s" : "%d", buf);',
+        'sscanf(line, "%d\\0%s", &n, word);',
+        'sscanf(line, N_("%d\\0") "%s", &n, word);',
+        'sscanf(line, N_("%15s"), word);',
+        'scanf("%\'*s %d", &n);',
+    )
+    for source in reported:
+        assert c_patterns(source) == {(1, "unbounded-read")}, source
+    for source in bounded:
+        assert c_patterns(source) == set(), source
+
+
+def test_c_cpp_buffer_size_rules_cover_every_listed_function():
+    copies = (
+        *("strcpy", "strcat", "stpcpy", "wcscpy", "wcscat", "wcpcpy", "_tcscpy", "_tcscat"),
+        *("_mbscpy", "_mbscat", "lstrcpy", "lstrcpyA", "lstrcpyW", "lstrcat", "lstrcatA", "lstrcatW"),
+    )
+    writes = (
+        *("sprintf", "vsprintf", "_stprintf", "_vstprintf", "wsprintf", "wsprintfA", "wsprintfW"),
+        *("wvsprintf", "wvsprintfA", "wvsprintfW"),
+    )
+    for name in copies:
+        assert c_patterns(f'{name}(buffer, name);\n{name}(buffer, "fixed");') == {(1, "unbounded-copy")}, name
+    for name in writes:
+        assert c_patterns(f'{name}(buffer, "%s", name);\n{name}(buffer, "%d", n);') == {
+            (1, "unbounded-write")
+        }, name
+    for name in ("gets", "_getws", "_getts"):
+        assert c_patterns(f"{name}(line);") == {(1, "unbounded-read")}, name
+    for name in ("scanf", "wscanf", "_tscanf"):
+        assert c_patterns(f'{name}("%s", word);\n{name}("%15s", word);') == {(1, "unbounded-read")}, name
+    for name in ("fscanf", "fwscanf", "_ftscanf", "sscanf", "swscanf", "_stscanf"):
+        assert c_patterns(f'{name}(input, "%s", word);\n{name}(input, "%15s", word);') == {
+            (1, "unbounded-read")
+        }, name
+
+
+def test_c_cpp_format_reading_is_bounded_for_hostile_input():
+    started = time.perf_counter()
+    assert c_patterns("sprintf(buf, " + '"%d" ' * 50_000 + ");") == set()
+    assert c_patterns('sprintf(buf, "' + "%" * 200_001 + '");') == {(1, "unbounded-write")}
+    assert c_patterns('scanf("%' + "9" * 100_000 + 's", name);') == set()
+    assert c_patterns('sprintf(buf, "\\x' + "f" * 100_000 + '");') == set()
+    # A line of unclosed \N{ escapes is read once, not once for each escape.
+    escapes = time.perf_counter()
+    assert c_patterns('sprintf(buf, "' + "\\N{" * 20_000 + '");') == set()
+    assert time.perf_counter() - escapes < 2
+    assert c_patterns('sprintf(buf, "' + "\\x{0" * 20_000 + "\\o{0" * 20_000 + '");') == set()
+    assert c_patterns('sprintf(buf, "%d\\N{\ud800}", n);') == set()
+    assert c_patterns('scanf("' + "%[" * 100_000 + '", set);') == {(1, "unbounded-read")}
+    # Deep nesting and too many translation choices make the text unknown. Deep nesting
+    # also stops the literal check of the format-string rule.
+    assert c_patterns("sprintf(buf, " + "(" * 20 + '"%d"' + ")" * 20 + ");") == {
+        (1, "format-string"),
+        (1, "unbounded-write"),
+    }
+    # Each choice doubles the texts: 8 are read, and 16 are more than the reader keeps.
+    choices = 'ngettext("%d", "%s", n) '
+    assert c_patterns(f"sscanf(line, {choices * 3}, word);") == {(1, "unbounded-read")}
+    assert c_patterns(f"sscanf(line, {choices * 4}, word);") == set()
+    assert c_patterns(f"sscanf(line, {choices * 20_000}, word);") == set()
+    assert time.perf_counter() - started < 10
+
+
 def test_c_cpp_unterminated_and_continued_literals_still_mask_text(tmp_path):
     assert c_patterns('system(cmd);\nauto s = R"x(never closed\nsystem(cmd);') == {(1, "command-execution")}
     assert c_patterns("system(cmd); /* never closed\nsystem(cmd);") == {(1, "command-execution")}
@@ -469,12 +724,7 @@ def test_c_source_cli_language_flag_single_file_and_exit_codes(tmp_path, capsys)
     assert main(["--db", str(database), "source-scan", f"{NATIVE}/insecure.c", "--output", str(output)]) == 0
     payload = json.loads(output.read_text(encoding="utf-8"))
     assert payload["scan"]["scan_type"] == "SAST" and payload["scan"]["status"] == "completed"
-    assert [(f["location"]["line"], f["location"]["pattern_id"]) for f in payload["findings"]] == [
-        (9, "command-execution"),
-        (14, "format-string"),
-        (15, "format-string"),
-        (20, "command-execution"),
-    ]
+    assert locations(payload["findings"]) == NATIVE_C_FINDINGS
     capsys.readouterr()
     assert main(["--db", str(database), "source-scan", NATIVE]) == 2
     assert json.loads(capsys.readouterr().out)["findings"] == 0

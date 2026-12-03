@@ -38,7 +38,7 @@ A portfolio and learning project with explicitly documented coverage.
 | XSS | Reflection checks and supported GET query execution in Chromium | Expected probe alert required for confirmation |
 | SQL injection | Repeated baseline, boolean, and control comparisons | Stable differential behavior; errors alone stay suspected |
 | IDOR | Explicit JSON resources across two verified accounts | Matching resource identity and protected content required |
-| Source analysis | Python/JavaScript SQL construction, eval, secret-like literals. Opt-in C/C++ shell commands and format strings built from non-literal values | Suspected findings; source is never executed |
+| Source analysis | Python/JavaScript SQL construction, eval, secret-like literals. Opt-in C/C++ shell commands and format strings built from non-literal values, and buffer copies, writes and reads without a size limit | Suspected findings; source is never executed |
 | Dashboard | Stored scans, findings, filters, JSON exports | Local, read-only SQLite access |
 
 ## Quick start
@@ -103,12 +103,15 @@ execution is supported; POST reflection remains suspected. SQLi requires three
 stable baseline/true/false/independent-control rounds, including reversed order;
 dynamic responses conservatively remain unconfirmed. No timing-based claims.
 
-Mappings explicitly use **OWASP Top 10:2021**, not a mixture of editions:
-[A03 Injection](https://top10.owasp.org/2021/A03_2021-Injection/) for XSS, SQLi,
-SQL construction, eval, shell commands and format strings; [A01 Broken Access Control](https://top10.owasp.org/2021/A01_2021-Broken_Access_Control/)
-for IDOR; [A07 Identification and Authentication Failures](https://top10.owasp.org/2021/A07_2021-Identification_and_Authentication_Failures/)
-for suspected hardcoded credentials. Pattern findings are contextual mappings,
-not claims that a complete OWASP category was assessed.
+Mappings explicitly use **OWASP Top 10:2021**, not a mixture of editions.
+[A03 Injection](https://top10.owasp.org/2021/A03_2021-Injection/) covers XSS, SQLi,
+SQL construction, eval, shell commands, format strings and the C/C++ buffer size rules.
+[A01 Broken Access Control](https://top10.owasp.org/2021/A01_2021-Broken_Access_Control/)
+covers IDOR, and [A07 Identification and Authentication Failures](https://top10.owasp.org/2021/A07_2021-Identification_and_Authentication_Failures/)
+covers suspected hardcoded credentials. The 2021 list has no memory-safety category,
+so the buffer size rules use A03, whose mapped CWEs include CWE-20 Improper Input
+Validation. Pattern findings are contextual mappings, not claims that a complete
+OWASP category was assessed.
 
 The [data contract](docs/data-contract.md) defines persistence and export.
 Secrets are redacted before persistence, and response evidence is minimized.
@@ -221,41 +224,74 @@ scan is refused.
 C and C++ files use a lexical scanner. Comments, string and character literals and
 C++ raw strings are masked before matching. A string or character literal that is
 never closed masks the rest of its line, and an unclosed block comment or raw string
-masks the rest of the file. Lines end at LF or CRLF. Two rules report calls whose
-key argument is not a string literal:
+masks the rest of the file. Lines end at LF or CRLF. Five rules report calls:
 
-* `command-execution`: `system` and `popen`, including `std::system` and the
-  Windows `_popen`, `_wsystem`, `_wpopen`, `_tsystem` and `_tpopen` forms.
-  `system(NULL)`, which only checks that a shell exists, is not reported, also with
-  a cast such as `(char *)NULL`.
-* `format-string`: the format argument of `printf`, `fprintf`, `sprintf`,
-  `snprintf`, `dprintf`, `asprintf`, `syslog`, the wide `wprintf`, `fwprintf` and
-  `swprintf`, and the Windows `_tprintf`, `_ftprintf`, `_snprintf` and `_snwprintf`.
+* `command-execution`: `system` and `popen` with a command that is not a string
+  literal, including `std::system` and the Windows `_popen`, `_wsystem`, `_wpopen`,
+  `_tsystem` and `_tpopen` forms. `system(NULL)`, which only checks that a shell
+  exists, is not reported, also with a cast such as `(char *)NULL`.
+* `format-string`: a format that is not a string literal in `printf`, `fprintf`,
+  `sprintf`, `snprintf`, `dprintf`, `asprintf`, `syslog`, the wide `wprintf`,
+  `fwprintf` and `swprintf`, and the Windows `_tprintf`, `_ftprintf`, `_snprintf`
+  and `_snwprintf`.
+* `unbounded-copy`: a source that is not a string literal in `strcpy`, `strcat`,
+  `stpcpy`, the wide `wcscpy`, `wcscat` and `wcpcpy`, and the Windows `_tcscpy`,
+  `_tcscat`, `_mbscpy`, `_mbscat`, `lstrcpy` and `lstrcat` forms. None of them is
+  given the size of its destination.
+* `unbounded-write`: `sprintf`, `vsprintf` and the Windows `_stprintf`,
+  `_vstprintf`, `wsprintf` and `wvsprintf` forms, unless the format is a literal
+  whose every conversion has a maximum length that the format sets. Integers,
+  characters, pointers, `%e`, `%g`, `%a` and a `%s` with a precision such as
+  `%.32s` have one. A `%s` without a precision, `%f`, which prints all 309 integer
+  digits of the largest double, the Windows `%Z` for counted strings, a width or
+  precision taken from an argument as in `%.*s`, and a format that is not a readable
+  literal do not.
+* `unbounded-read`: `gets` and its `_getws` and `_getts` forms, which never limit
+  their input, and a `%s`, `%S` or `%[` conversion without a maximum field width in
+  the format of `scanf`, `fscanf`, `sscanf`, the wide `wscanf`, `fwscanf` and
+  `swscanf`, and the Windows `_tscanf`, `_ftscanf` and `_stscanf`. A width as in
+  `%63s`, assignment suppression as in `%*s` and the POSIX `%ms`, which allocates
+  the buffer, are not reported.
 
 These count as literal: adjacent literals, `__FILE__` and the other predefined
 string macros, a macro joined to a literal as in `"%" PRIu64` or `PROG ": %s"`, an
-object-like macro whose every definition in the same file is literal by these
-rules, parentheses or a cast around a literal, the gettext lookups `_`, `N_`,
-`gettext`, `dgettext`, `dcgettext`, `ngettext`, `dngettext` and `dcngettext`, and
-the Windows `_T`, `_TEXT`, `__T`, `TEXT` and `__TEXT` macros around a literal. A
-call with a literal before its format position, such as the C++
-`swprintf(buffer, L"%ls", text)` overload, is left alone. Explicit member calls
-such as `obj.printf(...)` and `ptr->system(...)`, functions in other namespaces or
-class templates, and declarations are not reported.
+object-like macro whose every definition in the same file is literal by these rules,
+parentheses or a cast around a literal, the gettext lookups `_`, `gettext`,
+`dgettext`, `dcgettext`, `ngettext`, `dngettext` and `dcngettext`, the gettext
+marker `N_`, and the Windows `_T`, `_TEXT`, `__T`, `TEXT` and `__TEXT` macros around
+a literal. A translation can be longer than its original, so for `unbounded-copy`
+and `unbounded-write` a gettext lookup is not literal. `N_` only marks a literal for
+translation and the Windows macros only make it wide, so they keep its length. The
+formats of `unbounded-write` and `unbounded-read` are read from their literals,
+escapes included, with the `inttypes.h` `PRI` and `SCN` macros, parentheses, casts,
+`N_` and the Windows macros. `unbounded-read` also reads every choice of a gettext
+lookup, because a translation keeps the conversions of its original. Any other macro
+in a format leaves it unread, as in `"%" OFF_FMT "u"`, and so does a string macro
+defined in the same file, so `sprintf` reports it and `scanf` does not. A call with
+a literal before its command, format or source argument, such as the C++
+`swprintf(buffer, L"%ls", text)` overload or `sscanf` of a literal string, is left
+alone. Explicit member calls such as `obj.printf(...)` and `ptr->system(...)`,
+functions in other namespaces or class templates, and declarations are not reported.
 
-Both rules map to A03 Injection and every result is suspected. Files are never
-compiled or preprocessed. Macros from included headers or other files are not
-expanded, so `printf(FMT)` is reported when `FMT` comes from a header. Conditional
-compilation is not evaluated and macro bodies are skipped. The `v` variants such as
-`vprintf` are not checked, because they forward a format that a wrapper function
-received, and calls of such wrappers are not followed. A format chosen by a
-conditional expression is reported even when both choices are literals. An
-identifier directly before the name, alone or followed by `*` or `&`, reads as a
-return type, so a statement macro without a semicolon or an expression such as
-`mask & system(cmd)` hides that call. Inside a class, a call of a member function
-named `system` or `printf` without `this->` is reported. Memory-safety functions
-such as `gets` and `strcpy` are not covered yet. The fixtures in
-`tests/fixtures/native` are text only and are never built.
+All five rules map to A03 Injection and every result is suspected. The buffer size
+rules look for CWE-120, classic buffer overflows, and `gets` is also CWE-242, an
+inherently dangerous function. They know no buffer sizes and follow no data flow. A
+copy into a buffer that was sized for it, as after `malloc(strlen(s) + 1)`, is
+reported, and a short literal or a `%d` can still overflow a smaller buffer. Calls
+that take a size, such as `strncpy`, `snprintf` and `memcpy`, are not checked. Files
+are never compiled or preprocessed. Macros from included headers or other files are
+not expanded, so `printf(FMT)` is reported when `FMT` comes from a header.
+Conditional compilation is not evaluated and macro bodies are skipped. The `v`
+variants such as `vprintf` and `vscanf` are not checked by `format-string` and
+`unbounded-read`, because they forward a format that a wrapper function received,
+and calls of such wrappers are not followed. A `vsprintf` with such a format is
+reported, because that format can print text of any length. A choice between
+literals, as in `done ? "%d" : "%u"`, is not literal, so `unbounded-read` leaves it
+unread and the other rules report it. An identifier directly before the name, alone
+or followed by `*` or `&`, reads as a return type, so a statement macro without a
+semicolon or an expression such as `mask & system(cmd)` hides that call. Inside a
+class, a call of a member function named `system` or `printf` without `this->` is
+reported. The fixtures in `tests/fixtures/native` are text only and are never built.
 
 ## Reproduce the portfolio demo
 

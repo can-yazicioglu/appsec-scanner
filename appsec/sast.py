@@ -6,6 +6,7 @@ import io
 import os
 import re
 import tokenize
+import unicodedata
 from pathlib import Path
 
 from .models import finding, location
@@ -57,19 +58,111 @@ C_FORMAT_CALLS = {
     **dict.fromkeys(("fprintf", "fwprintf", "_ftprintf", "dprintf", "sprintf", "asprintf", "syslog"), 1),
     **dict.fromkeys(("snprintf", "swprintf", "_snprintf", "_snwprintf"), 2),
 }
+# String copies that are not given the size of their destination, with the index of the
+# source argument.
+C_COPY_CALLS = dict.fromkeys(
+    (
+        *("strcpy", "strcat", "stpcpy", "wcscpy", "wcscat", "wcpcpy"),
+        *("_tcscpy", "_tcscat", "_mbscpy", "_mbscat"),
+        *("lstrcpy", "lstrcpyA", "lstrcpyW", "lstrcat", "lstrcatA", "lstrcatW"),
+    ),
+    1,
+)
+# Formatted writes that are not given the size of their destination, with the index of
+# the format argument: sprintf, vsprintf and their Windows TCHAR and wsprintf forms.
+C_WRITE_CALLS = dict.fromkeys(
+    (
+        *("sprintf", "vsprintf", "_stprintf", "_vstprintf"),
+        *("wsprintf", "wsprintfA", "wsprintfW", "wvsprintf", "wvsprintfA", "wvsprintfW"),
+    ),
+    1,
+)
+# Reads into a buffer, with the index of the scanf format argument. gets and its wide and
+# TCHAR forms take no format and never limit their input. As with printf, the v variants
+# such as vscanf are left out because they forward a format.
+C_READ_CALLS = {
+    **dict.fromkeys(("gets", "_getws", "_getts"), None),
+    **dict.fromkeys(("scanf", "wscanf", "_tscanf"), 0),
+    **dict.fromkeys(("fscanf", "fwscanf", "_ftscanf", "sscanf", "swscanf", "_stscanf"), 1),
+}
+C_RULE_CALLS = {
+    "command-execution": C_COMMAND_CALLS,
+    "format-string": C_FORMAT_CALLS,
+    "unbounded-copy": C_COPY_CALLS,
+    "unbounded-write": C_WRITE_CALLS,
+    "unbounded-read": C_READ_CALLS,
+}
+# A word boundary and no "$" before the name, which is what (?<![\w$]) means here. Written
+# this way, the regex engine skips text that cannot start a name much faster.
 C_CALL = re.compile(
-    r"(?<![\w$])(?P<name>"
-    + "|".join(sorted({*C_COMMAND_CALLS, *C_FORMAT_CALLS}, key=len, reverse=True))
+    r"\b(?<!\$)(?P<name>"
+    + "|".join(sorted({name for calls in C_RULE_CALLS.values() for name in calls}, key=len, reverse=True))
     + r")\s*\("
 )
-# Calls whose result is a translation or a wide form of literal arguments, with the
-# indexes that must be literal: gettext lookups and the Windows TEXT and _T macros.
-C_LITERAL_WRAPPERS = {
-    **dict.fromkeys(("_", "N_", "gettext", "_T", "_TEXT", "__T", "TEXT", "__TEXT"), (0,)),
+# Calls whose result is a translation of literal arguments, with the indexes that must be
+# literal: the gettext lookups. A translation keeps the conversions of a format, but its
+# length can differ from the original.
+C_TRANSLATIONS = {
+    **dict.fromkeys(("_", "gettext"), (0,)),
     **dict.fromkeys(("dgettext", "dcgettext"), (1,)),
     "ngettext": (0, 1),
     **dict.fromkeys(("dngettext", "dcngettext"), (1, 2)),
 }
+# Macros whose result is their literal argument or its wide form, so its length is kept:
+# gettext's N_, which only marks a literal for translation, and the Windows TEXT and _T.
+C_FIXED_WRAPPERS = dict.fromkeys(("N_", "_T", "_TEXT", "__T", "TEXT", "__TEXT"), (0,))
+C_LITERAL_WRAPPERS = {**C_TRANSLATIONS, **C_FIXED_WRAPPERS}
+# inttypes.h macros that complete an integer conversion, as in "%" PRIu64 or "%" SCNd32.
+C_INTEGER_MACRO = re.compile(
+    r"(?:PRI|SCN)[bBdiouxX](?:8|16|32|64|LEAST(?:8|16|32|64)|FAST(?:8|16|32|64)|MAX|PTR)"
+)
+# One string literal, with or without a prefix, as C_LEX matched it. A literal that is
+# never closed does not match.
+C_STRING_VALUE = re.compile(
+    r"""(?:u8|[LuU])?(?:R"(?P<delimiter>[^()\\\s"]{0,16})\((?P<raw>[\s\S]*)\)(?P=delimiter)\""""
+    r"""|"(?P<body>(?:\\[\s\S]|[^"\\])*)")"""
+)
+# Escapes in a string literal, with the C++23 delimited and named forms such as \x{25}
+# and \N{PERCENT SIGN}. No Unicode name is longer than 88 characters, and the limit keeps
+# a line of unclosed \N{ escapes from being read again for each of them.
+C_ESCAPE = re.compile(
+    r"\\(?:(?P<octal>[0-7]{1,3})|o\{(?P<braced_octal>[0-7]+)\}|x\{(?P<braced_hex>[0-9A-Fa-f]+)\}"
+    r"|x(?P<hex>[0-9A-Fa-f]+)|u\{(?P<braced_short>[0-9A-Fa-f]+)\}|u(?P<short>[0-9A-Fa-f]{4})"
+    r"|U(?P<long>[0-9A-Fa-f]{8})|N\{(?P<named>[^}\n]{0,100})\}|(?P<char>[\s\S]))"
+)
+C_SIMPLE_ESCAPES = {"a": "\a", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
+# The largest code unit of a literal by its prefix: a narrow or u8 literal has 8 bits and
+# a u literal 16. U literals have 32 bits, and L literals 16 or 32 by platform, so their
+# escapes are read whole.
+C_CODE_UNIT_MASKS = {"": 0xFF, "u8": 0xFF, "u": 0xFFFF}
+# Length modifiers of printf and scanf conversions: C, the Microsoft I, I32, I64 and w,
+# glibc's q, and the C23 wN, wfN, H, D and DD. glibc also reads Z as a length, but MSVC
+# reads %Z as a conversion that prints a counted string of any length, so Z is left out.
+# The conversion patterns are ASCII only, so a digit from another script is not a width.
+C_LENGTH = r"(?:hh|ll|I64|I32|wf?\d+|DD|[hljztLqwIHD])?"
+# One printf conversion: argument position, flags (with glibc's ' and I), width,
+# precision, length and the conversion character.
+C_PRINTF_CONVERSION = re.compile(
+    r"%(?:\d+\$)?[-+ #0'I]*(?P<width>\*(?:\d+\$)?|\d*)(?:\.(?P<precision>\*(?:\d+\$)?|\d*))?"
+    + C_LENGTH
+    + r"(?P<conversion>[\s\S]?)",
+    re.ASCII,
+)
+# printf conversions whose length has a maximum that the format sets, unless a width or
+# precision comes from an argument: integers, characters, pointers, %n, %%, and the
+# exponent and hexadecimal forms of floating point numbers. %f is not one of them, because
+# it prints every digit of the integer part, which is 309 digits for the largest double.
+C_SHORT_CONVERSIONS = frozenset("diouxXbBcCpn%eEgGaA")
+# One scanf conversion: argument position, flags (* suppresses the assignment, glibc also
+# takes ' and I), width, the POSIX m (allocate) modifier, length and the conversion
+# character, with the whole scanset of a %[ conversion.
+C_SCANF_CONVERSION = re.compile(
+    r"%(?:\d+\$)?(?P<flags>[*'I]*)(?P<width>\d*)(?P<allocate>m)?"
+    + C_LENGTH
+    + r"(?P<conversion>\[\^?\]?[^\]]*\]?|[\s\S]?)",
+    re.ASCII,
+)
+C_MAX_TEXTS = 8
 # Predefined macros that expand to a string literal.
 C_STRING_CONSTANTS = frozenset(
     ("__FILE__", "__DATE__", "__TIME__", "__TIMESTAMP__", "__BASE_FILE__", "__FILE_NAME__")
@@ -176,6 +269,30 @@ RULES = {
         "Injection",
         "A printf-family call takes its format from a value that is not a string literal. If external data reaches it, format directives can read or write memory.",
         'Use a literal format and pass external text as an argument, for example with "%s". Compiler warnings such as -Wformat-security and -Wformat-nonliteral find more cases with type information.',
+    ),
+    "unbounded-copy": (
+        "String copy without a size limit",
+        "high",
+        "A03:2021",
+        "Injection",
+        "A strcpy or strcat-family call copies a string that is not a literal, and the call is not given the size of its destination. A longer string writes past the end of the buffer.",
+        "Copy with a call that takes the destination size and check for truncation, for example snprintf, or strlcpy and strlcat where available, or use std::string in C++. Building with -D_FORTIFY_SOURCE=2 or 3 stops some overflows at run time.",
+    ),
+    "unbounded-write": (
+        "Formatted write without a size limit",
+        "high",
+        "A03:2021",
+        "Injection",
+        "A sprintf or vsprintf call is not given the size of its destination, and its format can print text of any length, such as a %s without a precision, a %f, a width or precision taken from an argument, or a format that is not a readable literal. Longer output writes past the end of the buffer.",
+        "Use snprintf or vsnprintf with the size of the destination and check the result for truncation, or give each %s a precision such as %.32s. Building with -D_FORTIFY_SOURCE=2 or 3 stops some overflows at run time.",
+    ),
+    "unbounded-read": (
+        "Input read without a size limit",
+        "high",
+        "A03:2021",
+        "Injection",
+        "A gets call, or a scanf-family %s or %[ conversion without a maximum field width, stores input of any length in a buffer. Longer input writes past the end of the buffer.",
+        "Read lines with fgets and the size of the buffer instead of gets, and give each %s and %[ conversion a width one less than the buffer size, as in %63s for a 64-byte buffer.",
     ),
 }
 
@@ -303,18 +420,22 @@ def javascript_patterns(text):
 
 
 def _c_shape(text):
-    """Return a same-length view of C source for matching calls, and its string macros.
+    """Return a same-length view of C source for matching calls, its macros and literals.
 
     Comments and character literals become spaces, every character of a string literal
     becomes '"' and preprocessor directives become spaces. Newlines stay in place, so
     offsets and line numbers match the original text. String macros are the predefined
     C_STRING_CONSTANTS and object-like macros whose every definition in the file is a
-    literal by the rules of _c_literal, as in #define USAGE "usage: %s\\n".
+    literal by the rules of _c_literal, as in #define USAGE "usage: %s\\n". Fixed macros
+    are those whose definitions are literal without a translation call, so their length
+    is known. The literals are the (start, end) offsets of the string literals.
     """
-    plain, flat, cursor = [], [], 0
+    plain, flat, strings, cursor = [], [], [], 0
     for match in C_LEX.finditer(text):
         if match.lastgroup == "number":
             continue
+        if match.lastgroup == "string":
+            strings.append((match.start(), match.end()))
         gap, fill = text[cursor : match.start()], '"' if match.lastgroup == "string" else " "
         plain += (gap, C_NOT_NEWLINE.sub(fill, match[0]))
         # The flat view keeps each literal and comment on one line, because a directive
@@ -323,19 +444,26 @@ def _c_shape(text):
         cursor = match.end()
     plain.append(text[cursor:])
     flat.append(text[cursor:])
-    plain, flat, literal = "".join(plain), "".join(flat), {}
+    plain, flat, literal, fixed = "".join(plain), "".join(flat), {}, {}
     for match in C_DEFINE.finditer(flat):
         body = C_CONTINUATION.sub(" ", match["body"])
-        context = (*_c_brackets(body), C_STRING_CONSTANTS)
-        strings_only = not body.startswith("(") and _c_literal(body, 0, len(body), context)
-        literal[match["name"]] = literal.get(match["name"], True) and strings_only
+        brackets = _c_brackets(body)
+        for found, wrappers in ((literal, C_LITERAL_WRAPPERS), (fixed, C_FIXED_WRAPPERS)):
+            context = (*brackets, C_STRING_CONSTANTS, wrappers)
+            strings_only = not body.startswith("(") and _c_literal(body, 0, len(body), context)
+            found[match["name"]] = found.get(match["name"], True) and strings_only
     # Macro bodies are skipped: their arguments are only known where the macro expands.
     pieces, cursor = [], 0
     for match in C_DIRECTIVE.finditer(flat):
         pieces += (plain[cursor : match.start()], C_NOT_NEWLINE.sub(" ", plain[match.start() : match.end()]))
         cursor = match.end()
     pieces.append(plain[cursor:])
-    return "".join(pieces), C_STRING_CONSTANTS | {name for name, value in literal.items() if value}
+    return (
+        "".join(pieces),
+        C_STRING_CONSTANTS | {name for name, value in literal.items() if value},
+        C_STRING_CONSTANTS | {name for name, value in fixed.items() if value},
+        strings,
+    )
 
 
 def _c_trailing_word(text):
@@ -448,10 +576,11 @@ def _c_literal(shape, start, end, context, depth=0):
     """True when shape[start:end] is built only from string literals.
 
     Adjacent literals, string macros, a macro joined to a literal (as in "%" PRIu64),
-    parentheses, a cast of a literal and the calls in C_LITERAL_WRAPPERS keep an
-    argument literal. context is (closing, commas, string macros).
+    parentheses, a cast of a literal and the wrapper calls keep an argument literal.
+    context is (closing, commas, string macros, wrapper calls), and the wrapper calls map
+    each name to the indexes of its arguments that must be literal.
     """
-    closing, commas, macros = context
+    closing, commas, macros, wrappers = context
     tokens = _c_tokens(shape, start, end, closing)
     none = (None, "", start, start)
     seen = False
@@ -460,17 +589,17 @@ def _c_literal(shape, start, end, context, depth=0):
         following = tokens[index + 1] if index + 1 < len(tokens) else none
         if kind == "literal":
             seen = True
-        elif kind == "word" and text in C_LITERAL_WRAPPERS and following[:2] == ("group", "("):
+        elif kind == "word" and text in wrappers and following[:2] == ("group", "("):
             continue
         elif kind == "word" and text in macros:
             seen = True
         elif kind == "word" and "literal" in (previous[0], following[0]):
             continue
-        elif kind == "group" and text == "(" and previous[0] == "word" and previous[1] in C_LITERAL_WRAPPERS:
+        elif kind == "group" and text == "(" and previous[0] == "word" and previous[1] in wrappers:
             spans = _c_arguments(shape, left, closing, commas) or []
             if depth >= C_MAX_NESTING or not all(
                 i < len(spans) and _c_literal(shape, *spans[i], context, depth + 1)
-                for i in C_LITERAL_WRAPPERS[previous[1]]
+                for i in wrappers[previous[1]]
             ):
                 return False
             seen = True
@@ -485,11 +614,171 @@ def _c_literal(shape, start, end, context, depth=0):
     return seen
 
 
+def _c_escape(match, mask=None):
+    """Return the character that one C_ESCAPE match stands for, or U+FFFD when it has none.
+
+    mask is the largest code unit of the literal, or None when it holds every character.
+    An octal or hexadecimal escape above it keeps only its low bits, as in GCC, which
+    warns about such an escape. Clang and MSVC reject it.
+    """
+    if match["named"] is not None:
+        try:
+            return unicodedata.lookup(match["named"])
+        # An unknown name raises KeyError, and a lone surrogate in it a UnicodeError.
+        except (KeyError, ValueError):
+            return "\ufffd"
+    octal = match["octal"] or match["braced_octal"]
+    hexadecimal = match["hex"] or match["braced_hex"]
+    number = octal or hexadecimal or match["short"] or match["braced_short"] or match["long"]
+    if number is None:
+        return C_SIMPLE_ESCAPES.get(match["char"], match["char"])
+    # Leading zeros keep the value, as in \x000000025, which is still "%".
+    digits, base = number.lstrip("0") or "0", 8 if octal else 16
+    if mask is not None and (octal or hexadecimal):
+        # The last eight digits hold every bit that a mask of up to 16 bits keeps.
+        return chr(int(digits[-8:], base) & mask)
+    if len(digits) > 8:
+        return "\ufffd"
+    value = int(digits, base)
+    return chr(value) if value < 0x110000 else "\ufffd"
+
+
+def _c_string_value(literal):
+    """Return the characters of one C string literal, or None when it is never closed."""
+    match = C_STRING_VALUE.fullmatch(literal)
+    if not match:
+        return None
+    if match["body"] is None:
+        return match["raw"]
+    mask = C_CODE_UNIT_MASKS.get(literal[: literal.index('"')])
+    # Line splicing comes before escapes, as in the translation phases of C.
+    return C_ESCAPE.sub(lambda escape: _c_escape(escape, mask), C_CONTINUATION.sub("", match["body"]))
+
+
+def _c_texts(view, start, end, wrappers, depth=0):
+    """Return the texts that the format shape[start:end] can have, or None when unknown.
+
+    Literals are decoded, an inttypes.h PRI or SCN macro reads as the integer conversion it
+    completes, and parentheses, casts and the calls in wrappers are followed, each call as
+    every choice of its literal arguments. Any other macro or value makes the text unknown.
+    The whole format ends at its first null character, as the C function reads it. view
+    is (text, shape, closing, commas, literal starts, literal ends).
+    """
+    text, shape, closing, commas, starts, ends = view
+    tokens = _c_tokens(shape, start, end, closing)
+    if not tokens or depth > C_MAX_NESTING:
+        return None
+    none = (None, "", start, start)
+    texts, done = [[]], start
+    for index, (kind, value, left, right) in enumerate(tokens):
+        previous = tokens[index - 1] if index else none
+        following = tokens[index + 1] if index + 1 < len(tokens) else none
+        if kind == "literal":
+            # A literal that spans lines is split into tokens there, so read it once.
+            pieces, position = [], max(0, bisect.bisect_right(starts, left) - 1)
+            while position < len(starts) and starts[position] < right:
+                if ends[position] > left and starts[position] >= done:
+                    piece = _c_string_value(text[starts[position] : ends[position]])
+                    if piece is None:
+                        return None
+                    pieces.append(piece)
+                    done = ends[position]
+                position += 1
+            choices = ["".join(pieces)]
+        elif kind == "word" and C_INTEGER_MACRO.fullmatch(value):
+            choices = ["d"]
+        elif kind == "word" and value in wrappers and following[:2] == ("group", "("):
+            continue
+        elif kind == "group" and value == "(" and previous[0] == "word" and previous[1] in wrappers:
+            spans = _c_arguments(shape, left, closing, commas) or []
+            choices = []
+            for position in wrappers[previous[1]]:
+                found = position < len(spans) and _c_texts(view, *spans[position], wrappers, depth + 1)
+                if not found:
+                    return None
+                choices += found
+        elif kind == "group" and value == "(" and following[0] == "literal":
+            continue
+        elif kind == "group" and value == "(":
+            choices = _c_texts(view, left + 1, right - 1, wrappers, depth + 1)
+            if choices is None:
+                return None
+        else:
+            return None
+        if len(choices) == 1:
+            for pieces in texts:
+                pieces.append(choices[0])
+        elif len(texts) * len(choices) > C_MAX_TEXTS:
+            return None
+        else:
+            texts = [[*pieces, choice] for pieces in texts for choice in choices]
+    joined = ["".join(pieces) for pieces in texts]
+    # Only the whole format ends at a null character, after its pieces are joined.
+    return [whole.split("\0", 1)[0] for whole in joined] if depth == 0 else joined
+
+
+def _c_printf_short(format_text):
+    """True when every conversion of a printf format has a maximum length that it sets."""
+    for match in C_PRINTF_CONVERSION.finditer(format_text):
+        width, precision, conversion = match["width"], match["precision"], match["conversion"]
+        if width.startswith("*") or (precision or "").startswith("*"):
+            return False
+        if conversion in ("s", "S"):
+            if precision is None:
+                return False
+        elif conversion not in C_SHORT_CONVERSIONS:
+            return False
+    return True
+
+
+def _c_scanf_unbounded(format_text):
+    """True when a scanf format stores a string without a maximum field width."""
+    for match in C_SCANF_CONVERSION.finditer(format_text):
+        if (
+            match["conversion"][:1] in ("s", "S", "[")
+            and "*" not in match["flags"]
+            and not match["allocate"]
+            # glibc reads a width of 0 as no width.
+            and not match["width"].strip("0")
+        ):
+            return True
+    return False
+
+
+def _c_reported(rule, index, spans, shape, contexts, view):
+    """True when rule reports a call of one of its functions with these argument spans."""
+    context, fixed = contexts
+
+    def literal(position, using=context):
+        return _c_literal(shape, *spans[position], using)
+
+    if rule == "unbounded-copy":
+        # A translation can be longer than its original, so only a fixed literal is safe.
+        return len(spans) == 2 and not literal(0, fixed) and not literal(index, fixed)
+    if index is None:
+        return len(spans) == 1 and not literal(0)
+    # A literal before the key position means another overload or a project macro, such
+    # as the C++ swprintf(buffer, format, ...) form, so the call is left alone.
+    if index >= len(spans) or _c_null(shape, *spans[index], context[0]) or any(map(literal, range(index))):
+        return False
+    if rule in ("command-execution", "format-string"):
+        return not literal(index)
+    if rule == "unbounded-write":
+        # As for copies, a translated format can be longer than its original.
+        texts = _c_texts(view, *spans[index], C_FIXED_WRAPPERS)
+        return texts is None or not all(map(_c_printf_short, texts))
+    # Translators keep the conversions of a format, so a translated scanf format is read as
+    # its original, and a format that cannot be read is left alone.
+    texts = _c_texts(view, *spans[index], C_LITERAL_WRAPPERS)
+    return texts is not None and any(map(_c_scanf_unbounded, texts))
+
+
 def c_patterns(text):
-    """Find shell commands and printf-family format arguments that are not string literals."""
-    shape, macros = _c_shape(text)
+    """Find the calls that the C and C++ rules in C_RULE_CALLS report, as (line, rule)."""
+    shape, macros, fixed, strings = _c_shape(text)
     closing, commas = _c_brackets(shape)
-    context = (closing, commas, macros)
+    contexts = ((closing, commas, macros, C_LITERAL_WRAPPERS), (closing, commas, fixed, C_FIXED_WRAPPERS))
+    view = (text, shape, closing, commas, [start for start, _ in strings], [end for _, end in strings])
     newlines = [match.start() for match in re.finditer("\n", text)]
     matches = set()
     for match in C_CALL.finditer(shape):
@@ -497,18 +786,12 @@ def c_patterns(text):
         if not _c_free_call(shape, match.start()):
             continue
         spans = _c_arguments(shape, match.end() - 1, closing, commas)
-        command = name in C_COMMAND_CALLS
-        index = C_COMMAND_CALLS[name] if command else C_FORMAT_CALLS[name]
-        if not spans or index >= len(spans) or _c_parameters(shape, spans, closing):
-            continue
-        if _c_null(shape, *spans[index], closing):
-            continue
-        # A literal before the format position means another overload or a project macro,
-        # such as the C++ swprintf(buffer, format, ...) form, so the call is left alone.
-        if any(_c_literal(shape, *spans[position], context) for position in range(index + 1)):
+        if not spans or _c_parameters(shape, spans, closing):
             continue
         line = bisect.bisect_left(newlines, match.start()) + 1
-        matches.add((line, "command-execution" if command else "format-string"))
+        for rule, calls in C_RULE_CALLS.items():
+            if name in calls and _c_reported(rule, calls[name], spans, shape, contexts, view):
+                matches.add((line, rule))
     return matches
 
 

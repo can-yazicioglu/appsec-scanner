@@ -5,6 +5,7 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define PROG "report"
 #define USAGE "usage: report [name]\n"
@@ -42,4 +43,25 @@ void report(uint64_t count, const char *name)
     my_system(name);
     warn_user("%s\n", name);
     LOG("%s\n", name);
+}
+
+/* Copies, writes and reads whose length is limited. */
+void copy_name(char *out, size_t size, uint64_t count, const char *name)
+{
+    char banner[64];
+    char word[16];
+    char *copy = NULL;
+    int number;
+    strcpy(banner, PROG);
+    strcat(banner, " v1");
+    sprintf(banner, "%d items, %.20s", (int) count, name);
+    sprintf(banner, "%" PRIu64 " (%5.1e)%%", count, 0.5);
+    snprintf(banner, sizeof banner, _("%d files"), (int) count);
+    snprintf(out, size, "%s", name);
+    if (fgets(banner, sizeof banner, stdin) && sscanf(banner, "%15s %d", word, &number) == 2) {
+        printf("%s %d\n", word, number);
+    }
+    if (scanf("%*s %ms", &copy) == 1) {
+        free(copy);
+    }
 }

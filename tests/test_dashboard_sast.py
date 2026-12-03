@@ -49,7 +49,10 @@ def test_c_cpp_findings_render_as_suspected_with_masked_literals(tmp_path):
     client = create_app(db).test_client()
     assert {f["evidence"]["verification"]["language"] for f in exported["findings"]} == {"c", "cpp"}
     listing = client.get(f"/scans/{exported['scan']['id']}").get_data(as_text=True)
-    assert listing.count("confidence-suspected") == len(exported["findings"]) == 6
+    assert listing.count("confidence-suspected") == len(exported["findings"]) == 15
+    for title in ("String copy without a size limit", "Formatted write without a size limit",
+                  "Input read without a size limit"):
+        assert title in listing
     for finding in exported["findings"]:
         html = client.get(f"/findings/{finding['id']}").get_data(as_text=True)
         assert "Manual review required." in html and "Confirmed</span>" not in html
