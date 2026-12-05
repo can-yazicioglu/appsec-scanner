@@ -250,6 +250,74 @@ translation choices) takes about 1.3 s. Its `\N{` case takes 0.06 s. Without the
 length limit on `\N{` names it took 12 s, and the test fails on its 2 s limit for that
 case.
 
+## Unreleased JavaScript regular expression, template and JSX literals, 2026-12-05
+
+Local Python 3.13.18, 3.12.3 and 3.11.18 with Playwright Chromium. `pytest -q` →
+**153 passed**, 1 skipped on each (the file permission test skips as root). `ruff
+check appsec tests examples` → clean. `git diff --check` → clean. With the
+`appsec/sast.py` of main, given the names and arguments the new tests use, all 7 new
+or changed JavaScript tests failed: evidence showed literal text, findings were
+missed or came from code in a substitution or a regular expression, and the hostile
+input test stopped at its 120 s timeout. Each of 24 variants of the change that
+drops one rule, such as the JSX closing tag, the kind of a brace, the apostrophe,
+the attribute string that spans lines, the line ends of comments, the template
+escape or where a name starts in the secret pattern, made a test fail.
+
+Before this change, a quote, slash or star inside a regular expression literal moved
+every mask after it. A scan of a file with the escape helper
+`text.replace(/"/g, '&quot;').replace(/'/g, '&#39;')` and a quoted API key below it
+stored the key in the SQLite database and the JSON export as the evidence of its
+`hardcoded-secret` finding, and missed the SQL string on the next line. In a React
+component, the apostrophe of `Don't` opened a string that put the single-quoted link
+after it into the evidence. With the change, `appsec source-scan` of those files
+exits 0, and the key and the other quoted test values are in neither the database
+nor the export. The dashboard served the scan, a filtered scan page, a finding and
+the export without them, and its export matched the CLI export.
+
+Lexer check against a JavaScript parser: 4,084 JavaScript files of up to 1 MB (41.6
+million characters, 1,055 of them with regular expression literals) from ESLint
+(8f5174c), Express (43fca52), Handlebars (13a7a67), highlight.js (35f9887), jQuery
+(3a0ae6f), Lodash (2b5e6f7), Moment (c2a703a), the `lib` folder of Node.js (b4e1e7a),
+pdf.js (abf8a8f), Underscore (5c1e5f6) and webpack (cde0cb7), npm 10.9.9 and corepack
+as installed with Node 22.23.5, and the Playwright 1.65.3 driver and `/usr/share` of
+the test machine. acorn 8.16.0, the parser inside Node, gave the comments, strings,
+template literals and regular expressions of each file. The new lexer found the same
+spans in every file. The old one left 175,584 characters of strings and comments
+unmasked in 287 files and masked 3,034,659 characters of code in 223 files.
+
+JSX check: the 1,529 JavaScript files that acorn 8.18.0 with acorn-jsx 5.3.2 parses
+in the examples of Next.js (57aa387f) and Gatsby (0ac6c88), the fixtures of React
+(1b7f0e2) and the Material UI component docs (eb5ec30), 896 of them with JSX. The new
+lexer left no string, attribute string, template literal or comment unmasked, and
+masked 189 characters of code in 7 files, after an apostrophe or a path in JSX text.
+The old one left 1,041 characters unmasked in 16 files and masked 5,736 characters
+of code in 22 files. Both gave the same 10 findings.
+
+Findings in the parser corpus went from 236 to 187, and the evidence of each new
+finding is its line masked with acorn's spans. Before, the evidence of 12 findings
+showed text from inside a string, template or comment. Of the 66 findings only the
+old code gave, all `sql-construction`, 63 were templates whose SQL word was in the
+code of a substitution, mostly a `replace` call, and 3 were on lines the old lexer
+misread. Of the 17 only the new code gives, 8 are templates inside a substitution,
+now read on their own, and 9 (4 `hardcoded-secret`, 4 `sql-construction` and 1
+`eval`) are on lines the old lexer misread. Unchanged results: scans of
+`tests/fixtures/source`, `appsec`, `tests` and `examples`, also with all four
+languages, and of `tests/fixtures/native` and `/usr/include` with `--language c
+--language cpp` gave identical findings, evidence, statuses and errors before and
+after.
+
+Scan time, with each file lexed once for the rules and the evidence: the JavaScript
+rules and evidence masking took 12.6 s for the 4,084 files before and 8.4 s after
+(medians of three alternating rounds). corepack took 144 ms and 100 ms, a 0.67 MB
+Playwright bundle 262 ms and 167 ms, webpack's JavaScript syntax parser 187 ms and
+104 ms, and the 0.9 MB test file of 300,000 empty strings 583 ms and 948 ms (medians
+of five runs). 41 hostile files of about 1 MB take 0.1 to 1.2 s each, among them
+regular expressions that never close, templates nested 330,000 deep, deep braces and
+parentheses, apostrophes, attribute strings that never close and long names. A file
+of SQL strings joined by `+` took 21 s before and 0.4 s after, one with 110,000
+`eval` calls 16 s and 0.4 s, and a name of 40,000 characters 29 s, where one of 1 MB
+now takes 0.1 s.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
@@ -262,8 +330,12 @@ case.
 * IDOR requires truthful ownership/private-content assertions and separately
   verified accounts; supports JSON reads, not writes or automatic enumeration.
 * SAST is lightweight pattern review, not full parsing for JavaScript, data flow,
-  dependency scanning or proof of exploitability. Redaction minimizes evidence,
-  not a general DLP guarantee.
+  dependency scanning or proof of exploitability. The JavaScript lexer tells a
+  division from a regular expression by the code before the `/`, and reads JSX by
+  a few rules rather than a grammar. In rare code it can still misread a literal,
+  as after a labelled block or function, after `yield` or `await` used as a name,
+  or in JSX text that holds a lone backtick or `/*`. Text from a later literal can
+  then reach evidence. Redaction minimizes evidence, not a general DLP guarantee.
 * C and C++ rules are lexical. Directory scans read them only with `--language`,
   and a single C or C++ file is scanned by its extension. There is no
   preprocessing, include resolution or type information. Only string macros
