@@ -15,13 +15,81 @@ SQL_WORD = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER
 SECRET_NAME = re.compile(
     r"(?:password|passwd|secret|secret_key|api_?key|access_?token|auth_?token|token)$", re.I
 )
-JS_LEX = re.compile(
-    r"""(?P<string>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"""
+# JavaScript lexing, see javascript_spans: runs of code, comments, and single characters
+# that open a literal or a bracket or may divide. A comment or template literal that is
+# never closed runs to the end of the file, and a quoted string to the end of its line,
+# so the text after an opener stays masked.
+JS_TOKEN = re.compile(
+    r"""(?P<code>[^"'`/(){}\[\]]+)|(?P<comment>//[^\n\r\u2028\u2029]*|/\*[\s\S]*?(?:\*/|\Z))|(?P<mark>[\s\S])"""
 )
+JS_STRINGS = {
+    quote: re.compile(
+        quote + rf"[^{quote}\\\n]*(?:\\(?:\r\n|[\s\S]|\Z)[^{quote}\\\n]*)*(?:(?P<close>{quote})|(?=\n)|\Z)"
+    )
+    for quote in "\"'"
+}
+# Template text up to its closing backtick, a "${" or the end of the file.
+JS_TEMPLATE_TEXT = re.compile(r"[^`\\$]*(?:(?:\\(?:[\s\S]|\Z)|\$(?!\{))[^`\\$]*)*")
+# A regular expression literal. It never holds a line end, and a "/" inside a character
+# class or after a backslash does not close it.
+JS_REGEX = re.compile(
+    r"/[^\\/\[\n\r\u2028\u2029]*(?:(?:\\[^\n\r\u2028\u2029]|\[[^\]\\\n\r\u2028\u2029]*"
+    r"(?:\\[^\n\r\u2028\u2029][^\]\\\n\r\u2028\u2029]*)*\])[^\\/\[\n\r\u2028\u2029]*)*/[\w$]*"
+)
+JS_LINE_END = re.compile(r"[\n\r\u2028\u2029]")
+# JavaScript white space and line ends: Python's, and the byte order mark U+FEFF.
+JS_SPACE = (
+    " \t\n\v\f\r\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+JS_NAME_END = re.compile(r"[\w$]+\Z")
+# What follows the "/" of a JSX closing tag, as in </div> or </>.
+JS_TAG_START = re.compile(r"[^\W\d]|[$>]")
+# The head of a class, as in class A, class A extends B or class extends ns.Base, and
+# of a function, as in function, function* f or async function f.
+JS_CLASS_HEAD = re.compile(
+    r"(?<![\w$.])class(?:\s+(?!extends\b)[\w$]+)?(?:\s+extends\s+[\w$]+(?:\s*\.\s*[\w$]+)*)?\Z"
+)
+JS_FUNCTION_HEAD = re.compile(r"(?<![\w$.])(?:async\s+)?function(?:(?:\s*\*\s*|\s+)[\w$]+|\s*\*)?\Z")
+# A "/" after one of these keywords starts a regular expression, as after an operator.
+JS_EXPRESSION_KEYWORDS = frozenset(
+    (
+        "await",
+        "case",
+        "default",
+        "delete",
+        "do",
+        "else",
+        "extends",
+        "in",
+        "instanceof",
+        "new",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    )
+)
+# A statement follows the ")" that closes the condition after one of these keywords.
+JS_CONDITION_KEYWORDS = frozenset(("if", "for", "while", "with"))
+# A "{" after one of these keywords opens a block.
+JS_BLOCK_KEYWORDS = frozenset(("catch", "do", "else", "finally", "try"))
+# A quote right after a name opens a string only after one of these words, as in the
+# minified return"x" or import"y". After any other name, as in the JSX text Don't, it is
+# an apostrophe.
+JS_STRING_KEYWORDS = JS_EXPRESSION_KEYWORDS | frozenset(
+    ("accessor", "as", "async", "from", "get", "import", "of", "set", "static")
+)
+# What follows a JSX attribute string in its tag: another attribute, a spread, ">" or "/>".
+JS_ATTRIBUTE_AFTER = re.compile(r"\s*(?:/?>|\{|[^\W\d][\w$:.-]*[\s=/>{])")
+JS_PLUS_AFTER = re.compile(r"\s*\+")
 # Python counts CRLF and a lone CR as line ends, besides LF.
 PYTHON_LINE_END = re.compile(r"\r\n?")
+# A name starts only where no name character comes before it, so a long word is read
+# once and not again from each of its characters, which took quadratic time.
 JS_SECRET = re.compile(
-    r"""(?:\b(?:const|let|var)\s+)?["']?(?P<name>[A-Za-z_$][\w$]*)["']?\s*[:=]\s*(?P<literal>"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|`(?:\\.|[^`\\])+`)"""
+    r"""(?:\b(?:const|let|var)\s+)?(?<![\w$])["']?(?P<name>[\w$]+)["']?\s*[:=]\s*(?P<literal>"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|`(?:\\.|[^`\\])+`)"""
 )
 # C and C++ lexing: comments (with line continuations), raw strings, prefixed string and
 # character literals, and numbers. An opener that is never closed still masks text: a
@@ -297,20 +365,279 @@ RULES = {
 }
 
 
-def blank(value):
-    return "".join("\n" if c == "\n" else " " for c in value)
+def _js_name_char(char):
+    """Return whether char can be part of a JavaScript name.
+
+    Besides letters, digits, "_" and "$", names hold combining marks such as Devanagari
+    vowel signs and the zero-width joiners, which Python's \\w does not match.
+    """
+    if char.isascii():
+        return char.isalnum() or char in "_$"
+    return char in "\u200c\u200d" or ("_" + char).isidentifier()
 
 
-def safe_source_lines(text, python, lexer=JS_LEX):
+def _js_word_before(code, end):
+    """Return the name or keyword that ends at code[end], or its last eleven characters,
+    which no keyword has, or "" when code[end] is no name character."""
+    first = end + 1
+    while first and end - first < 10 and _js_name_char(code[first - 1]):
+        first -= 1
+    return code[first : end + 1]
+
+
+def _js_attribute_string_end(text, start, quote):
+    """Return the end of the string at text[start] that does not close on its line, when
+    it is a JSX attribute string, or None.
+
+    A JSX attribute string, as in title="...", has no escapes and may span lines, unlike
+    a JavaScript string. It counts as one when an attribute name and "=" come before it
+    and another attribute, a spread, ">" or "/>" after it.
+    """
+    before = start - 1
+    while before >= 0 and text[before] in " \t":
+        before -= 1
+    if before < 1 or text[before] != "=":
+        return None
+    before -= 1
+    while before >= 0 and text[before] in " \t":
+        before -= 1
+    if before < 0 or not (_js_name_char(text[before]) or text[before] == "-"):
+        return None
+    close = text.find(quote, start + 1)
+    if close < 0 or not JS_ATTRIBUTE_AFTER.match(text, close + 1):
+        return None
+    return close + 1
+
+
+def _js_starts_expression(code, index, regex_ok, block):
+    """Return whether the class or function keyword at code[index] starts an expression,
+    as after an operator or return, rather than a declaration, as after ";", a block,
+    export, or a value that ends the line before. regex_ok and block describe the code
+    before the run, see _js_slash_after."""
+    before = index - 1
+    while before >= 0 and code[before] in JS_SPACE:
+        before -= 1
+    if before < 0:
+        return regex_ok and not block
+    if code[before] == ";":
+        return False
+    word = _js_word_before(code, before)
+    return word in JS_EXPRESSION_KEYWORDS if word else True
+
+
+def _js_slash_after(code, regex_ok, block):
+    """Read the end of a run of JavaScript code that has no trailing white space.
+
+    Return (regex_ok, paren, block): whether a "/" after the run starts a regular
+    expression, what a "(" after it opens, and whether a "{" after it opens a block
+    rather than an object literal. paren is True for the condition of if, for, while,
+    with or for await, which a statement follows, None for the parameters of a function
+    expression, whose body ends like an object literal, and False for any other. The
+    regex_ok and block arguments give the same for the code before the run.
+
+    A "/" divides after a name or a number, unless the name is a keyword that precedes
+    an expression and not a property name, and after a postfix ++ or -- or a number
+    that ends with its decimal point. After any other operator or punctuation it starts
+    an expression. After a value "of" is the keyword of a for-of loop, which an
+    expression follows, and elsewhere a name. A "{" opens a block after ";", "=>",
+    else, do, try, catch, finally and the head of a class declaration, and an object
+    literal after other code.
+    """
+    head = code[-256:]
+    offset = len(code) - len(head)
+    if "function" in head:
+        function = JS_FUNCTION_HEAD.search(head)
+        if function is not None:
+            expression = _js_starts_expression(code, offset + function.start(), regex_ok, block)
+            return False, None if expression else False, False
+    if "class" in head:
+        declaration = JS_CLASS_HEAD.search(head)
+        if declaration is not None:
+            expression = _js_starts_expression(code, offset + declaration.start(), regex_ok, block)
+            return False, False, not expression
+    last = code[-1]
+    tail = code[-11:]
+    name = JS_NAME_END.search(tail)
+    if name is None:
+        if _js_name_char(last):
+            # A name that ends with a character outside \w, such as a combining mark.
+            return False, False, False
+        if last == ";" or code.endswith("=>"):
+            return True, False, True
+        return not (code.endswith(("++", "--")) or (last == "." and code[-2:-1].isdigit())), False, False
+    index = len(code) - len(tail) + name.start()
+    # No keyword is longer than ten characters, and a private name such as #delete is
+    # none either.
+    if index and (code[index - 1] == "#" or _js_name_char(code[index - 1])):
+        return False, False, False
+    before = index - 1
+    while before >= 0 and code[before] in JS_SPACE:
+        before -= 1
+    if before >= 0 and code[before] == "." and code[before - 1 : before] != ".":
+        return False, False, False
+    word = name[0]
+    if word == "of":
+        if before < 0:
+            return not regex_ok, False, False
+        if not _js_name_char(code[before]):
+            return code.endswith(("++", "--"), 0, before + 1), False, False
+        return _js_word_before(code, before) not in JS_EXPRESSION_KEYWORDS, False, False
+    if word == "await" and _js_word_before(code, before) == "for":
+        if before < 3 or code[before - 3] != ".":
+            return True, True, False
+    return word in JS_EXPRESSION_KEYWORDS, word in JS_CONDITION_KEYWORDS, word in JS_BLOCK_KEYWORDS
+
+
+def javascript_spans(text):
+    """Find the comments and literals of JavaScript source, as (start, end, kind).
+
+    kind is "comment", "string" for a quoted string, "template" for a whole template
+    literal, "substitution" for each "${...}" in a template, or "regex" for a regular
+    expression literal. The spans inside a substitution come before the spans of the
+    substitution and its template, which cover them.
+
+    Whether "/" divides or starts a regular expression depends on the code before it,
+    see _js_slash_after. After ")" it divides, unless the parenthesis closes the
+    condition of if, for, while or with. After "}" it starts an expression when the
+    brace closes a block and divides when it closes an object literal or the body of a
+    function or class expression. A "{" opens a block after ")", after the "}" of a
+    block, at the start and where _js_slash_after says so, and elsewhere an object
+    literal, as in JSX attributes and children. A "/" between "<" and a name or ">", as
+    in the JSX closing tag </div>, does not start a regular expression. A regular
+    expression never spans lines, so a "/" that closes none on its line divides, and so
+    does any later "/" on that line. Trying each again could take quadratic time.
+
+    A quote right after a name opens a string only when the name is one of
+    JS_STRING_KEYWORDS, and a string that does not close on its line may be a JSX
+    attribute string, see _js_attribute_string_end.
+    """
+    spans = []
+    # For each "{" whether it opens a block, or (template start, "${" start) for a
+    # substitution.
+    braces = []
+    parens = []  # what each open parenthesis holds, see _js_slash_after
+    regex_ok, paren, block, regex_from = True, False, True, 0
+    position, length = 0, len(text)
+    if text.startswith("#!"):
+        # A hashbang line, as in "#!/usr/bin/env node", is a comment.
+        line_end = JS_LINE_END.search(text)
+        position = line_end.start() if line_end else length
+        spans.append((0, position, "comment"))
+    while position < length:
+        match = JS_TOKEN.match(text, position)
+        start, position = match.span()
+        if match.lastgroup == "code":
+            code = match[0].rstrip(JS_SPACE)
+            if code:
+                regex_ok, paren, block = _js_slash_after(code, regex_ok, block)
+            continue
+        if match.lastgroup == "comment":
+            spans.append((start, position, "comment"))
+            continue
+        mark, template = match[0], None
+        if mark in "\"'":
+            if (
+                start
+                and _js_name_char(text[start - 1])
+                and _js_word_before(text, start - 1) not in JS_STRING_KEYWORDS
+            ):
+                # An apostrophe, as in the JSX text Don't, opens no string.
+                continue
+            string = JS_STRINGS[mark].match(text, start)
+            position = string.end()
+            if string["close"] is None:
+                position = _js_attribute_string_end(text, start, mark) or position
+            spans.append((start, position, "string"))
+            regex_ok = block = False
+        elif mark == "/":
+            literal = None
+            closing_tag = text[start - 1 : start] == "<" and JS_TAG_START.match(text, position)
+            if regex_ok and start >= regex_from and not closing_tag:
+                literal = JS_REGEX.match(text, start)
+                if literal is None:
+                    line_end = JS_LINE_END.search(text, start)
+                    regex_from = line_end.start() if line_end else length
+            if literal:
+                position = literal.end()
+                spans.append((start, position, "regex"))
+            regex_ok, block = literal is None, False
+        elif mark == "`":
+            template = start
+        elif mark == "(":
+            parens.append(paren)
+            regex_ok, block = True, False
+        elif mark == ")":
+            held = parens.pop() if parens else False
+            regex_ok, block = held is True, held is not None
+        elif mark == "[":
+            regex_ok, block = True, False
+        elif mark == "]":
+            regex_ok = block = False
+        elif mark == "{":
+            # A "{" right after this one opens the same kind.
+            braces.append(block)
+            regex_ok = True
+        elif braces and isinstance(braces[-1], tuple):
+            # This "}" ends a substitution, and its template goes on.
+            template, opened = braces.pop()
+            spans.append((opened, position, "substitution"))
+        else:
+            # A "{" right after this one opens the same kind again.
+            regex_ok = block = braces.pop() if braces else True
+        paren = False
+        if template is not None:
+            position = JS_TEMPLATE_TEXT.match(text, position).end()
+            if position == length:
+                spans.append((template, length, "template"))
+            elif text[position] == "`":
+                position += 1
+                spans.append((template, position, "template"))
+                regex_ok = block = False
+            else:
+                braces.append((template, position))
+                position += 2
+                regex_ok, block = True, False
+    # A template whose substitution is still open runs to the end of the file, and so
+    # does that substitution.
+    for brace in braces:
+        if isinstance(brace, tuple):
+            spans += ((brace[0], length, "template"), (brace[1], length, "substitution"))
+    return spans
+
+
+def _merged(spans):
+    """Sort (start, end) spans and join the ones that overlap or touch."""
+    merged = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _blanked(text, spans):
+    """Return text with the characters of each span turned into spaces, except line ends."""
+    pieces, cursor = [], 0
+    for start, end in _merged(spans):
+        pieces += (text[cursor:start], C_NOT_NEWLINE.sub(" ", text[start:end]))
+        cursor = end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
+def safe_source_lines(text, language, js_spans=None):
     """Mask complete string spans before selecting lines, including multiline literals.
 
     Lines end at "\\n" alone, as the JavaScript and C rules count them. Python text has
     its CRLF and CR line ends turned into "\\n" first, because the Python parser counts
     those too. Form feeds and Unicode line separators such as U+2028 never end a line,
-    so each line and its masks match the line numbers that the rules report.
+    so each line and its masks match the line numbers that the rules report. JavaScript
+    regular expression literals are masked like strings. js_spans can pass the
+    javascript_spans of the text, so the rules and the evidence lex it once.
     """
     spans = []
-    if python:
+    if language == "python":
         text = PYTHON_LINE_END.sub("\n", text)
         lines = text.split("\n")
         offsets, cursor = [], 0
@@ -334,17 +661,15 @@ def safe_source_lines(text, python, lexer=JS_LEX):
                 spans.append(
                     (offsets[token.start[0] - 1] + token.start[1], offsets[token.end[0] - 1] + token.end[1])
                 )
+    elif language == "javascript":
+        if js_spans is None:
+            js_spans = javascript_spans(text)
+        spans = [(start, end) for start, end, _ in js_spans]
     else:
-        spans = [(m.start(), m.end()) for m in lexer.finditer(text) if m.lastgroup != "number"]
-    merged = []
-    for start, end in sorted(spans):
-        if merged and start <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
-        else:
-            merged.append((start, end))
+        spans = [(m.start(), m.end()) for m in C_LEX.finditer(text) if m.lastgroup != "number"]
     # One join keeps masking linear for files with many literals.
     pieces, cursor = [], 0
-    for start, end in merged:
+    for start, end in _merged(spans):
         pieces += (text[cursor:start], '"[REDACTED]"' + "\n" * text.count("\n", start, end))
         cursor = end
     pieces.append(text[cursor:])
@@ -396,26 +721,51 @@ def python_patterns(text):
     return matches
 
 
-def javascript_patterns(text):
-    no_comments = JS_LEX.sub(lambda m: blank(m[0]) if m.lastgroup == "comment" else m[0], text)
-    no_strings = JS_LEX.sub(lambda m: blank(m[0]), no_comments)
+def javascript_patterns(text, spans=None):
+    if spans is None:
+        spans = javascript_spans(text)
+    # The rules read the code without comments and regular expression literals, and the
+    # eval rule also without strings and template literals.
+    code = _blanked(text, [(start, end) for start, end, kind in spans if kind in ("comment", "regex")])
+    no_strings = _blanked(
+        code, [(start, end) for start, end, kind in spans if kind in ("string", "template")]
+    )
+    substitutions = sorted((start, end) for start, end, kind in spans if kind == "substitution")
+    openers = [start for start, _ in substitutions]
+    newlines = [match.start() for match in re.finditer("\n", text)]
     matches = set()
     for match in re.finditer(r"(?<![\w$])eval\s*\(", no_strings):
-        matches.add((text.count("\n", 0, match.start()) + 1, "eval"))
-    for match in JS_SECRET.finditer(no_comments):
+        matches.add((bisect.bisect_left(newlines, match.start()) + 1, "eval"))
+    for match in JS_SECRET.finditer(code):
         if (
             SECRET_NAME.search(match["name"])
             and "${" not in match["literal"]
             and literal_secret(match["literal"][1:-1])
         ):
-            matches.add((text.count("\n", 0, match.start()) + 1, "hardcoded-secret"))
-    for match in JS_LEX.finditer(no_comments):
-        if match.lastgroup != "string" or not SQL_WORD.search(match[0]):
+            matches.add((bisect.bisect_left(newlines, match.start()) + 1, "hardcoded-secret"))
+    for start, end, kind in spans:
+        if kind == "string":
+            literal, substituted = code[start:end], False
+        elif kind == "template":
+            # A template is read without the code of its substitutions, which can hold
+            # names such as replace or update, and nested literals, which count alone.
+            pieces, cursor = [], start
+            index = bisect.bisect_left(openers, start)
+            while index < len(openers) and openers[index] < end:
+                pieces.append(code[cursor : openers[index]])
+                cursor = substitutions[index][1]
+                index = bisect.bisect_left(openers, cursor)
+            pieces.append(code[cursor:end])
+            literal, substituted = " ".join(pieces), len(pieces) > 1
+        else:
             continue
-        tail = no_comments[match.end() :].lstrip()
-        before = no_comments[: match.start()].rstrip()
-        if (match[0].startswith("`") and "${" in match[0]) or tail.startswith("+") or before.endswith("+"):
-            matches.add((text.count("\n", 0, match.start()) + 1, "sql-construction"))
+        if not SQL_WORD.search(literal):
+            continue
+        before = start
+        while before and code[before - 1].isspace():
+            before -= 1
+        if substituted or JS_PLUS_AFTER.match(code, end) or code[before - 1 : before] == "+":
+            matches.add((bisect.bisect_left(newlines, start) + 1, "sql-construction"))
     return matches
 
 
@@ -883,14 +1233,16 @@ def run_source_scan(
                 # A UTF-8 byte order mark is not source text, and ast.parse rejects it.
                 text = raw.decode("utf-8-sig")
                 language = source_language(path)
-                native = language in ("c", "cpp")
+                spans = None
                 if language == "python":
                     patterns = python_patterns(text)
                 elif language == "javascript":
-                    patterns = javascript_patterns(text)
+                    # The rules and the evidence read the same comments and literals.
+                    spans = javascript_spans(text)
+                    patterns = javascript_patterns(text, spans)
                 else:
                     patterns = c_patterns(text)
-                lines = safe_source_lines(text, language == "python", C_LEX if native else JS_LEX)
+                lines = safe_source_lines(text, language, spans)
                 # Gather snippets only after matching. Literals and comments are masked.
                 for line, rule in sorted(patterns):
                     title, severity, category, name, explanation, remediation = RULES[rule]

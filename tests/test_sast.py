@@ -1,5 +1,7 @@
 import json
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -9,7 +11,14 @@ from appsec.cli import main
 from appsec.exporter import export_scan
 from appsec.models import normalize_finding
 from appsec.repository import Repository
-from appsec.sast import SOURCE_LANGUAGES, c_patterns, javascript_patterns, python_patterns, run_source_scan
+from appsec.sast import (
+    SOURCE_LANGUAGES,
+    c_patterns,
+    javascript_patterns,
+    javascript_spans,
+    python_patterns,
+    run_source_scan,
+)
 
 
 def test_python_js_rules_suspected_and_source_relative(tmp_path):
@@ -170,6 +179,269 @@ def test_python_js_evidence_quotes_the_reported_line_with_its_masks(tmp_path):
         assert evidence(repo.list_findings(sid)) == expected
         assert "private-segment" not in json.dumps(export_scan(repo, sid))
     assert b"private-segment" not in (tmp_path / "store.db").read_bytes()
+
+
+def test_js_regular_expressions_keep_later_literals_masked(tmp_path):
+    # A quote, slash or star inside a regular expression literal opens no string or
+    # comment. Read as one, it moved the masks and put secrets into the evidence.
+    (tmp_path / "escape.js").write_text(
+        "function escapeAttribute(text) {\n"
+        "  return text.replace(/\"/g, '&quot;').replace(/'/g, '&#39;');\n"
+        "}\n"
+        'const apiKey = "first-0123456789abcdef-private-segment";\n'
+        'const query = "SELECT name FROM users WHERE id = " + id;\n'
+        "eval(input);\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "patterns.js").write_text(
+        "const quote = /'/; const password = 'second-private-segment';\n"
+        'const slash = /[/\'"`]/u, token = "third-private-segment";\n'
+        "if (ready) /\\/*'/.test(path) && eval(path);\n"
+        "const ratio = total / count; const secret = 'fourth-private-segment' + ratio / 2;\n"
+        "const url = /https?:\\/\\//; eval(url);\n",
+        encoding="utf-8",
+    )
+    with Repository(tmp_path / "store.db") as repo:
+        sid = run_source_scan(tmp_path, repo)
+        assert repo.get_scan(sid)["status"] == "completed"
+        results = repo.list_findings(sid)
+        assert locations(results) == [
+            ("escape.js", 4, "hardcoded-secret"),
+            ("escape.js", 5, "sql-construction"),
+            ("escape.js", 6, "eval"),
+            ("patterns.js", 1, "hardcoded-secret"),
+            ("patterns.js", 2, "hardcoded-secret"),
+            ("patterns.js", 3, "eval"),
+            ("patterns.js", 4, "hardcoded-secret"),
+            ("patterns.js", 5, "eval"),
+        ]
+        assert evidence(results) == {
+            ("escape.js", 4): 'const apiKey = "[REDACTED]";',
+            ("escape.js", 5): 'const query = "[REDACTED]" + id;',
+            ("escape.js", 6): "eval(input);",
+            ("patterns.js", 1): 'const quote = "[REDACTED]"; const password = "[REDACTED]";',
+            ("patterns.js", 2): 'const slash = "[REDACTED]", token = "[REDACTED]";',
+            ("patterns.js", 3): 'if (ready) "[REDACTED]".test(path) && eval(path);',
+            ("patterns.js", 4): 'const ratio = total / count; const secret = "[REDACTED]" + ratio / 2;',
+            ("patterns.js", 5): 'const url = "[REDACTED]"; eval(url);',
+        }
+        assert "private-segment" not in json.dumps(export_scan(repo, sid))
+    assert b"private-segment" not in (tmp_path / "store.db").read_bytes()
+
+
+def test_js_spans_tell_regular_expressions_from_division():
+    def literals(text):
+        return [(kind, text[start:end]) for start, end, kind in sorted(javascript_spans(text))]
+
+    # A "/" divides after a value: a name or number that is not a keyword before an
+    # expression, a literal, ")", "]", a postfix ++ or --, or the "}" of an object
+    # literal or of a function or class expression.
+    for text in (
+        "a = b / c / d",
+        "f(a) / 2 / x",
+        "items[0] / 2 / x",
+        "obj.return / 2 / x",
+        "this.#delete / 2 / y",
+        "x++ / 2 / y",
+        "a = 1. / 2 / x",
+        "x = y\n/re/g.test(z)",
+        "x = {a: 1} / 2 / y",
+        "x = function () {} / 2 / y",
+        "x = class {} / 2 / y",
+        "x = of / 2 / y",
+        # Names can end with a combining mark, and U+FEFF is white space.
+        "r = \u0917\u0924\u093f / 2 / x",
+        "r = a\ufeff / 2 / x",
+    ):
+        assert literals(text) == []
+    assert literals("`a` / 2 / x") == [("template", "`a`")]
+    assert literals("'a' / 2 / x") == [("string", "'a'")]
+    # Elsewhere it starts a regular expression, also after the condition of if, for,
+    # while or with, after a block and after a keyword such as return or typeof.
+    for text in (
+        "return /re/",
+        "x = typeof /re/",
+        "[/re/]",
+        "a && /re/",
+        "if (ok) /re/.test(s)",
+        "for (const k in o) /re/.test(k)",
+        "while (i--) /re/.test(s)",
+        "function f() {}\n/re/.test(s)",
+        "class A extends B {}\n/re/.test(s)",
+        "x = 1; class A {}\n/re/.test(s)",
+        "try {} finally {}\n/re/.test(s)",
+        "x = () => {}\n/re/.test(s)",
+        "x = 1; {}\n/re/.test(s)",
+        "for (const m of /re/.exec(s)) {}",
+        "for await (const m of g) /re/.test(m)",
+        "class A extends /re/.constructor {}",
+    ):
+        assert literals(text) == [("regex", "/re/")]
+    assert literals("r = /[/]\"/g; s = '\"';") == [("regex", '/[/]"/g'), ("string", "'\"'")]
+    assert literals("r = /\\/'/; s = 'x';") == [("regex", "/\\/'/"), ("string", "'x'")]
+    assert literals("a = 1 /* c */ / 2 / b") == [("comment", "/* c */")]
+    assert literals("#!/usr/bin/env node\nx = /a/") == [("comment", "#!/usr/bin/env node"), ("regex", "/a/")]
+    # Line comments and the hashbang line also end at CR, U+2028 and U+2029.
+    for line_end in "\r\u2028\u2029":
+        assert literals(f"a = 1 // c{line_end}s = 'x'") == [("comment", "// c"), ("string", "'x'")]
+        assert literals(f"#!node{line_end}s = 'x'") == [("comment", "#!node"), ("string", "'x'")]
+    # In JSX a "/" after "<" closes a tag, and braces in attributes and children hold
+    # expressions, so a "/" after them divides.
+    assert literals("<p>a</p>{/* 'x' */}") == [("comment", "/* 'x' */")]
+    assert literals('<Foo a={b} {...c} /><a href="/x">') == [("string", '"/x"')]
+    # A quote right after a name is an apostrophe, unless the name is a keyword such as
+    # return, and a JSX attribute string can span lines.
+    assert literals("<p>Don't <a href='/x'>y</a></p>") == [("string", "'/x'")]
+    assert literals('return"a"+b') == [("string", '"a"')]
+    assert literals('<p title="a\nb" id="c">') == [("string", '"a\nb"'), ("string", '"c"')]
+    # A regular expression never spans lines. One that does not close on its line was
+    # a division, and every later "/" on that line divides too.
+    assert literals("a = (/b\nc / d)") == []
+    assert literals("x = (/[ /y/ + 1)") == []
+    # Template literals nest through their substitutions, which hold code.
+    assert literals("t = `a ${ {b: `c ${d}`}.b } e`") == [
+        ("template", "`a ${ {b: `c ${d}`}.b } e`"),
+        ("substitution", "${ {b: `c ${d}`}.b }"),
+        ("template", "`c ${d}`"),
+        ("substitution", "${d}"),
+    ]
+    # A quoted string ends at its line end unless a backslash continues it. A comment,
+    # template or substitution that is never closed runs to the end of the file.
+    assert literals("s = 'abc\nx = 'd';") == [("string", "'abc"), ("string", "'d'")]
+    assert literals('s = "a\\\nb";') == [("string", '"a\\\nb"')]
+    assert literals('s = "a\\\r\nb";') == [("string", '"a\\\r\nb"')]
+    assert literals("t = `a\\` b` + c") == [("template", "`a\\` b`")]
+    assert literals("a = 1; /* note\nb = 'x';") == [("comment", "/* note\nb = 'x';")]
+    assert literals("t = `a ${b + `c\nd") == [
+        ("template", "`a ${b + `c\nd"),
+        ("substitution", "${b + `c\nd"),
+        ("template", "`c\nd"),
+    ]
+
+
+def test_js_sql_templates_are_read_without_their_substitutions():
+    # Code in a substitution, such as a replace call, is not SQL text of the template,
+    # and a template or string nested in one is reported on its own line.
+    assert javascript_patterns(
+        'const file = `${name.replace(/-/g, "_")}.json`;\n'
+        "const select = `SELECT * FROM items WHERE id = ${id}`;\n"
+        "const remove = `${flag\n"
+        "  ? `DELETE FROM items WHERE id = ${id}`\n"
+        '  : ""}`;\n'
+        'const update = `${"UPDATE items SET name = " + name}`;\n'
+        'const where = id + " OR DELETE FROM t";\n'
+    ) == {(2, "sql-construction"), (4, "sql-construction"), (6, "sql-construction"), (7, "sql-construction")}
+
+
+def test_js_rules_skip_regular_expression_text():
+    # The text of a regular expression is no secret, SQL or call.
+    assert (
+        javascript_patterns(
+            "const check = /password = 'hunter22'/;\n"
+            'const pattern = /SELECT "name"/.source + table;\n'
+            "const call = /eval\\(x\\)/;\n"
+        )
+        == set()
+    )
+
+
+def test_js_jsx_markup_keeps_literals_masked(tmp_path):
+    # JSX closing tags, comments in braces, apostrophes in text and attribute strings
+    # that span lines keep every literal masked.
+    (tmp_path / "Account.js").write_text(
+        "export function Account({ user, props }) {\n"
+        "  return (\n"
+        '    <section className="account">\n'
+        "      <h1>Account</h1>{/*\n"
+        "        eval(debugHook) stays until PIN first-private-segment rotates\n"
+        "      */}\n"
+        "      <p>Don't share <a href='/keys/second-private-segment'>keys</a> {eval(a)}</p>\n"
+        '      <a onClick={() => eval(b)}>Run</a> <a href="https://x.test/?key=third-private-segment">docs</a>\n'
+        "      <Code text={`run fourth-private-segment\n"
+        "      `} /> {eval(c)}\n"
+        '      <Input value={user.name} {...props} /><a href="/fifth-private-segment">x</a> {eval(d)}\n'
+        '      <p title="first line\n'
+        '        sixth-private-segment">{eval(e)}</p>\n'
+        '      <span>{page} / {pages}</span> <a href="/seventh-private-segment">{eval(f)}</a>\n'
+        "    </section>\n"
+        "  );\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    with Repository(tmp_path / "store.db") as repo:
+        sid = run_source_scan(tmp_path, repo)
+        assert repo.get_scan(sid)["status"] == "completed"
+        assert evidence(repo.list_findings(sid)) == {
+            ("Account.js", 7): '<p>Don\'t share <a href="[REDACTED]">keys</a> {eval(a)}</p>',
+            ("Account.js", 8): '<a onClick={() => eval(b)}>Run</a> <a href="[REDACTED]">docs</a>',
+            ("Account.js", 10): "} /> {eval(c)}",
+            ("Account.js", 11): '<Input value={user.name} {...props} /><a href="[REDACTED]">x</a> {eval(d)}',
+            ("Account.js", 13): ">{eval(e)}</p>",
+            ("Account.js", 14): '<span>{page} / {pages}</span> <a href="[REDACTED]">{eval(f)}</a>',
+        }
+        assert "private-segment" not in json.dumps(export_scan(repo, sid))
+    assert b"private-segment" not in (tmp_path / "store.db").read_bytes()
+
+
+def test_js_unclosed_literals_mask_the_rest_of_their_line_or_file(tmp_path):
+    sources = {
+        "string.js": "eval(a); const s = 'first-private-segment\neval(b);\n",
+        "template.js": "eval(a); const t = `second-private-segment\neval(b);\n",
+        "comment.js": "eval(a); /* third-private-segment\neval(b);\n",
+        "substitution.js": "eval(a); const u = `${run('fourth-private-segment')\neval(b);\n",
+    }
+    for name, text in sources.items():
+        (tmp_path / name).write_text(text, encoding="utf-8")
+    with Repository(tmp_path / "store.db") as repo:
+        sid = run_source_scan(tmp_path, repo)
+        assert repo.get_scan(sid)["status"] == "completed"
+        assert evidence(repo.list_findings(sid)) == {
+            ("comment.js", 1): 'eval(a); "[REDACTED]"',
+            ("string.js", 1): 'eval(a); const s = "[REDACTED]"',
+            ("string.js", 2): "eval(b);",
+            ("substitution.js", 1): 'eval(a); const u = "[REDACTED]"',
+            ("template.js", 1): 'eval(a); const t = "[REDACTED]"',
+        }
+        assert "private-segment" not in json.dumps(export_scan(repo, sid))
+    assert b"private-segment" not in (tmp_path / "store.db").read_bytes()
+
+
+# Inputs that took quadratic time or longer. The child prints the seconds of each.
+LINEAR_SCAN = """
+import time
+from appsec.sast import javascript_patterns, javascript_spans, safe_source_lines
+
+for text in (
+    "x = 1;\\n" + "(/[" * 200_000,  # regular expressions that never close
+    "`${" * 200_000,  # substitutions that never close
+    '"SELECT a" + ' * 60_000 + "b;",  # SQL strings joined by +
+    "eval(x);\\n" * 80_000,  # a finding on every line
+    "x = " + "a" * 400_000,  # one long name
+    "`" + "$" * 400_000,  # a long template
+    "a'" * 200_000,  # apostrophes
+    'a="x\\n' * 100_000,  # attribute strings that never close
+):
+    started = time.perf_counter()
+    spans = javascript_spans(text)
+    javascript_patterns(text, spans)
+    safe_source_lines(text, "javascript", spans)
+    print(time.perf_counter() - started)
+"""
+
+
+def test_js_scanning_stays_linear_for_hostile_input():
+    # In a child process a scan far from linear fails at the timeout, where it would
+    # otherwise run for hours.
+    result = subprocess.run(
+        [sys.executable, "-c", LINEAR_SCAN],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=True,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    seconds = [float(line) for line in result.stdout.split()]
+    assert len(seconds) == 8 and max(seconds) < 5
 
 
 def test_sources_with_a_utf8_byte_order_mark_are_scanned(tmp_path, capsys):

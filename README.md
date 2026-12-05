@@ -196,10 +196,21 @@ obfuscation, unusual syntax and cross-file flows can be missed; fixtures and
 constant expressions may be false positives. Source is never imported/executed.
 
 Locations are source-relative paths and one-based lines. Quoted source literals
-are masked before evidence is stored, including multiline literals. Evidence
-quotes the reported line. Lines end at LF or CRLF, and in Python also at a lone
-CR, as Python counts them. Form feeds and Unicode line separators such as U+2028
-do not end a line, so they do not move evidence or its masks to another line.
+and comments are masked before evidence is stored, including multiline literals,
+and in JavaScript so are template literals with their `${}` substitutions and
+regular expression literals. Whether a JavaScript `/` divides or starts a regular
+expression depends on the code before it: it starts one after `=`, `(`, `return`,
+a block or the condition of an `if`, and divides after a name, a number, a
+literal, `)`, `]` or the `}` of an object literal. JSX in `.js` files is read
+too: the `/` of a closing tag such as `</div>` starts no regular expression, a
+quote right after a word, as in `Don't`, opens no string, and attribute strings
+may span lines. A quoted string that is never closed masks the rest of its line,
+and a comment or template literal that is never closed masks the rest of the
+file. A template literal counts as constructed SQL by its own text, not by the
+code in its substitutions. Evidence quotes the reported line. Lines end at LF or
+CRLF, and in Python also at a lone CR, as Python counts them. Form feeds and
+Unicode line separators such as U+2028 do not end a line, so they do not move
+evidence or its masks to another line.
 Symlinks are skipped; `.git`, `.venv`, `venv`, `node_modules`, build directories
 and Python caches are excluded. Default bounds: 500 files, 1 MB/file, 10 MB total;
 CLI flags can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`, and
