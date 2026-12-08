@@ -36,8 +36,9 @@ Except kind, all may be null. DAST uses URL, uppercase HTTP method, optional
 parameter/input location. SAST uses source-relative POSIX path, 1-based integer
 line and rule pattern ID. Binary hardening findings, whose check IDs start with
 `binary.`, are SAST findings about a whole file: scan-relative POSIX path, null
-line and rule pattern ID. Unavailable or inapplicable = JSON null, never an empty
-string or invented value.
+line and rule pattern ID. Bytes of a file name that are not UTF-8 are written as
+`\xNN` escapes. Unavailable or inapplicable = JSON null, never an empty string or
+invented value.
 
 Evidence has all keys: `request` (object/null), `response` (object/null), `source`
 (string/null), `observations` (string array), `verification` (object with `method`

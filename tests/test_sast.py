@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -503,6 +504,25 @@ def test_source_cli_export_and_dashboard(tmp_path):
     page = client.get(f"/findings/{payload['findings'][0]['id']}")
     assert page.status_code == 200
     assert b"Manual review" in page.data or b"manual review" in page.data
+
+
+def test_source_file_names_that_are_not_utf8_are_stored_escaped(tmp_path):
+    from appsec.dashboard import create_app
+
+    database, output, source = tmp_path / "source.db", tmp_path / "source.json", tmp_path / "src"
+    source.mkdir()
+    try:
+        with open(os.fsencode(source) + b"/bad-\xff.py", "wb") as stream:
+            stream.write(b"eval(input())\n")
+    except OSError:
+        pytest.skip("this file system only accepts UTF-8 names")
+    (source / "good.py").write_text("eval(input())\n", encoding="utf-8")
+    assert main(["--db", str(database), "source-scan", str(source), "--output", str(output)]) == 0
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert [f["location"]["file_path"] for f in payload["findings"]] == ["bad-\\xff.py", "good.py"]
+    assert payload["scan"]["errors"] == []
+    page = create_app(database).test_client().get(f"/scans/{payload['scan']['id']}")
+    assert page.status_code == 200 and "bad-\\xff.py" in page.get_data(as_text=True)
 
 
 NATIVE = "tests/fixtures/native"

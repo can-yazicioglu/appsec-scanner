@@ -9,7 +9,7 @@ import tokenize
 import unicodedata
 from pathlib import Path
 
-from .models import finding, location
+from .models import display_path, finding, location
 
 SQL_WORD = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)
 SECRET_NAME = re.compile(
@@ -1202,14 +1202,14 @@ def run_source_scan(
         or not 1 <= max_total_bytes <= 100_000_000
     ):
         raise ValueError("Invalid source scan bounds")
-    scan_id = repository.start_scan(str(supplied), "SAST")
+    scan_id = repository.start_scan(display_path(str(supplied)), "SAST")
     errors, limitations, scanned, total = [], [], 0, 0
     try:
         for index, path in enumerate(source_files(root, selected)):
             if index >= max_files:
                 limitations.append("Source file count limit reached.")
                 break
-            relative = path.relative_to(root if root.is_dir() else root.parent).as_posix()
+            relative = display_path(path.relative_to(root if root.is_dir() else root.parent).as_posix())
             if (
                 path.is_symlink()
                 or not path.is_file()
