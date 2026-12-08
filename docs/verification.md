@@ -318,6 +318,94 @@ of SQL strings joined by `+` took 21 s before and 0.4 s after, one with 110,000
 `eval` calls 16 s and 0.4 s, and a name of 40,000 characters 29 s, where one of 1 MB
 now takes 0.1 s.
 
+## Unreleased ELF hardening checks, 2026-12-08
+
+Local Python 3.13.18, 3.12.3 and 3.11.18 with Playwright Chromium. `pytest -q` →
+**228 passed**, 2 skipped on each (the file permission tests skip as root), 76 of
+the tests new. `ruff check appsec tests examples` → clean. `git diff --check` →
+clean. Without root's permission override (`setpriv` dropping `CAP_DAC_OVERRIDE`
+and `CAP_DAC_READ_SEARCH`), `tests/test_binary.py` → 75 passed, including the test
+of a folder that can be listed but not entered. On main the new test module cannot
+import `appsec.binary`. Each of 76 variants of `appsec/binary.py` that drops or
+changes one rule or limit made a test fail, among them the last `GNU_STACK` header
+winning, the machines with a non-executable default stack, RELRO over zero bytes,
+the three spellings of immediate binding, partial RELRO in static PIE and musl
+programs, the Go and Rust markers, debug files, extended section numbering, the
+256-byte name limit, each size limit, opening folders and files through their
+parent folder without following links, closing those folders, escaped file names
+and the byte order in evidence.
+
+An independent review of the change found eight problems. All were fixed before
+the commit, each with a test that fails on the code from before the fix:
+
+* Names were copied up to the next NUL. A 2 MiB file with 65,533 needed libraries
+  that share one 1 MiB name, and a 128 MiB file whose 1,048,576 sections share a
+  64 MiB name, each stopped at a 3 GiB memory limit within 5 s. A 128 MiB file
+  whose 2.8 million dynamic symbols share a 64 MiB name did not finish in 120 s.
+  Names are now cut at 256 bytes and only the sections the checks need are kept:
+  the same files take 0.04 s and 37 MiB, 0.46 s and 144 MiB, and 1.6 s and 144 MiB.
+* A file name with bytes that are not UTF-8 stopped a binary scan at its first
+  finding. Source scans had the same fault on main: the file lost its findings,
+  `--output` wrote an empty file and exited 1, and the dashboard answered the scan
+  page and its export with HTTP 500. Such bytes are now stored as `\xNN`.
+* A folder that can be listed but not entered stopped the scan and hid its
+  siblings, and a folder swapped for a symbolic link during a scan was followed,
+  so a file outside the scanned folder was reported under an inside name. Folders
+  and files are now opened through their parent folder's descriptor.
+* Static PIE programs and musl programs were exempt from the lazy binding rule
+  because they bind every function at startup. A gcc 13 static PIE linked with
+  `-z relro -z lazy` still ends RELRO after the three reserved entries of
+  `.got.plt`, so the 22 function addresses that its startup code fills in stay
+  writable. The rule is now `partial-relro` and covers them.
+* A C program that only reads `RUST_BACKTRACE` counted as Rust and was not
+  checked. The `.rodata` test now also needs a `library/std/src/` path. The
+  other 31 ELF files under the folders compared below that hold `RUST_BACKTRACE`,
+  five of them in `node_modules` folders that scans skip, hold such a path too.
+* A missing `GNU_STACK` header was reported on RISC-V, LoongArch and 64-bit
+  PowerPC, where glibc 2.39 defaults to a non-executable stack and Linux sets no
+  read-implies-exec for 64-bit programs. Both were read from their sources.
+* The documentation now states which files get a limitation, the `.comment` and
+  `.rodata` reads, `__intel_security_cookie` and that firmware is judged by the
+  same rules.
+
+Comparison with GNU readelf 2.42: a separate script read the ELF header, program
+headers, section headers, dynamic section, dynamic symbols, `.comment` and
+`.rodata` of every file from readelf's output and applied the documented rules to
+it. Its findings and limitations matched the scanner's for all 4,048 ELF
+executables and shared libraries analyzed: 571 in `/usr/bin`, 99 in `/usr/sbin`,
+2,071 in `/usr/lib`, where 273 separate debug files were skipped, 63 in
+`/usr/libexec`, 425 in `/usr/local` (among them Python, and Go 1.24 and 1.25 with
+their 32 and 64-bit big-endian test files), 656 in `/opt` (Chromium, ffmpeg and
+SwiftShader builds), 19 in the Rust toolchain, 26 big-endian s390x libraries, 112
+files that clang 18 and lld built for MIPS, PowerPC, ARM, AArch64, RISC-V,
+LoongArch, SPARC V9, s390x and x86 as 32 and 64-bit files of both byte orders,
+with lazy and immediate binding, without RELRO, with an executable stack and
+without a `GNU_STACK` header, and 6 gcc 13 builds from the review, among them a
+static PIE with lazy binding and a C program that reads `RUST_BACKTRACE`. Debian
+strips the compiler note from Rust programs, so ripgrep, librsvg, rav1e, the
+GStreamer PTP helper and the `cryptography` module are found by their `.rodata`.
+In the tests, gcc 13.3, clang 18.1 and the s390x cross gcc built a hardened program
+without findings, and turning off one protection at a time reported exactly that
+rule.
+
+`appsec binary-scan /usr/bin` exits 0 with 101 findings: 35 `no-stack-protector`
+(mostly small programs such as `clear` and the ImageMagick wrappers), 28
+`partial-relro`, 26 `no-pie` (among them Go programs, pandoc and the Python builds
+in `/usr/bin`) and 12 `no-fortify`. Warm scans took 1.3 s for `/usr/bin` (785
+files) and 9.7 s for `/usr/lib` (12,432 files) with a peak of 82 MB. pandoc, with
+a 41 MB dynamic string table and 456,000 dynamic symbols, took 0.6 s, and a file
+whose symbol table has the 64 MiB maximum 0.8 s. The dashboard served that scan
+with 101 suspected rows and no line numbers, a page filtered to two checks with 54
+rows, a finding with the binary notice and the `elf-inspection` label, and an
+export equal to the CLI export apart from its time stamp. A scan of a file whose
+name ends in the byte 0xFF showed it as `tool-\xff`, and a source scan in the same
+store still shows its lines.
+
+Not verified here: programs for musl, as on Alpine, and 32-bit x86 programs linked
+against glibc, because neither C library is installed for them. The default stack
+of programs without a `GNU_STACK` header on RISC-V, LoongArch and 64-bit PowerPC
+comes from the glibc 2.39 and Linux sources, not from those machines.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
@@ -342,5 +430,12 @@ now takes 0.1 s.
   defined in the same file count as literal, and the write and read rules do not
   read a format through such a macro. The buffer size rules know no buffer sizes,
   so a buffer sized for its input is still reported.
+* ELF hardening checks read headers and dynamic symbols only. The stack protector
+  and FORTIFY checks infer the build from the symbols the linker kept, so a small
+  program built with `-fstack-protector-strong` or a program without a call of known
+  buffer size can be reported, and static programs and programs that mix C or C++
+  with Rust are not checked for them. Debug information and recorded compiler
+  options are not read, kernel images and firmware are judged by the rules for
+  Linux programs, and PE and Mach-O files are not supported.
 * Dashboard is a local read-only companion, without user accounts or scan launch.
   PortSwigger integration is deferred beyond v0.4.
