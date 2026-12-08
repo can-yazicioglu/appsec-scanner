@@ -43,6 +43,7 @@ VERIFICATION_LABELS = {
     "error-indicator": "Database error string (indicator only)",
     "two-account-content-comparison": "Two-account protected-content comparison",
     "static-pattern": "Static source pattern (not executed, no data-flow analysis)",
+    "elf-inspection": "ELF header and dynamic table inspection (file not executed)",
 }
 # Redacted URLs carry the mask percent-encoded.
 REDACTION = re.compile(re.escape(MASK) + "|" + re.escape(quote(MASK, safe="")))

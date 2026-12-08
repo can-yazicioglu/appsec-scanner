@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import uuid
 from datetime import datetime, timezone
 
@@ -11,6 +12,15 @@ LOCATION_KEYS = ("kind", "url", "method", "parameter", "input_location", "file_p
 
 def utcnow():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def display_path(text):
+    """Return a file path as text that UTF-8 can store.
+
+    Linux file names are bytes, and Python keeps the bytes that are not UTF-8 as lone
+    surrogates, which SQLite and JSON files reject. Those bytes become \\xNN escapes.
+    """
+    return os.fsencode(text).decode("utf-8", "backslashreplace")
 
 
 def location(kind, **kwargs):
@@ -70,12 +80,12 @@ def normalize_finding(value):
             raise ValueError("DAST requires URL and method")
         loc["method"] = loc["method"].upper()
     else:
-        if (
-            not loc["file_path"]
-            or not isinstance(loc["line"], int)
-            or loc["line"] < 1
-            or not loc["pattern_id"]
-        ):
+        # Binary checks point at a whole file, so their line is null.
+        if data["check_id"].startswith("binary."):
+            line_ok = loc["line"] is None
+        else:
+            line_ok = isinstance(loc["line"], int) and loc["line"] >= 1
+        if not loc["file_path"] or not line_ok or not loc["pattern_id"]:
             raise ValueError("SAST requires relative path, positive line and pattern ID")
         if loc["file_path"].startswith("/") or ".." in loc["file_path"].split("/"):
             raise ValueError("SAST path must be source-relative")
@@ -85,6 +95,7 @@ def normalize_finding(value):
     if data.get("owasp", {}).get("edition") != "2021" or data["owasp"].get("category") not in (
         "A01:2021",
         "A03:2021",
+        "A05:2021",
         "A07:2021",
     ):
         raise ValueError("Unsupported OWASP mapping")

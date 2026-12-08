@@ -5,7 +5,7 @@
 ### Investigate findings. Verify the evidence.
 
 A local application security toolkit for web scanning, access-control checks,
-source analysis, and a read-only results dashboard.
+source analysis, ELF hardening checks, and a read-only results dashboard.
 
 [![Scanner checks](https://github.com/can-yazicioglu/appsec-scanner/actions/workflows/ci.yml/badge.svg)](https://github.com/can-yazicioglu/appsec-scanner/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
@@ -39,6 +39,7 @@ A portfolio and learning project with explicitly documented coverage.
 | SQL injection | Repeated baseline, boolean, and control comparisons | Stable differential behavior; errors alone stay suspected |
 | IDOR | Explicit JSON resources across two verified accounts | Matching resource identity and protected content required |
 | Source analysis | Python/JavaScript SQL construction, eval, secret-like literals. Opt-in C/C++ shell commands and format strings built from non-literal values, and buffer copies, writes and reads without a size limit | Suspected findings; source is never executed |
+| Binary hardening | ELF executables and shared libraries without PIE, a non-executable stack, RELRO, immediate binding, a stack protector or FORTIFY_SOURCE | Suspected findings read from ELF headers. Files are never run |
 | Dashboard | Stored scans, findings, filters, JSON exports | Local, read-only SQLite access |
 
 ## Quick start
@@ -108,7 +109,8 @@ Mappings explicitly use **OWASP Top 10:2021**, not a mixture of editions.
 SQL construction, eval, shell commands, format strings and the C/C++ buffer size rules.
 [A01 Broken Access Control](https://top10.owasp.org/2021/A01_2021-Broken_Access_Control/)
 covers IDOR, and [A07 Identification and Authentication Failures](https://top10.owasp.org/2021/A07_2021-Identification_and_Authentication_Failures/)
-covers suspected hardcoded credentials. The 2021 list has no memory-safety category,
+covers suspected hardcoded credentials. [A05 Security Misconfiguration](https://top10.owasp.org/2021/A05_2021-Security_Misconfiguration/)
+covers missing hardening in built ELF files. The 2021 list has no memory-safety category,
 so the buffer size rules use A03, whose mapped CWEs include CWE-20 Improper Input
 Validation. Pattern findings are contextual mappings, not claims that a complete
 OWASP category was assessed.
@@ -303,6 +305,86 @@ or followed by `*` or `&`, reads as a return type, so a statement macro without 
 semicolon or an expression such as `mask & system(cmd)` hides that call. Inside a
 class, a call of a member function named `system` or `printf` without `this->` is
 reported. The fixtures in `tests/fixtures/native` are text only and are never built.
+
+### ELF hardening checks (unreleased)
+
+```sh
+appsec binary-scan /path/to/authorized/build/output --output results/binary.json
+appsec binary-scan /usr/bin/ssh
+```
+
+`binary-scan` reads Linux ELF executables and shared libraries and reports missing
+compiler and linker hardening, as checksec and Debian's `hardening-check` do. It
+reads the ELF header, program headers, dynamic section, section headers and dynamic
+symbol table of each file with bounded reads, in Python and without other tools.
+Files are never loaded, linked or run. 32 and 64-bit files of either byte order are
+read for any machine. The rules describe Linux user programs. Kernel images,
+firmware and other bare-metal files are judged by the same rules, so their findings
+may not apply.
+
+| Rule | Reported when | Severity |
+| --- | --- | --- |
+| `no-pie` | the file is a fixed-address executable (ELF type `EXEC`), so address space layout randomization cannot move it | low |
+| `executable-stack` | the `GNU_STACK` program header allows execution, or is missing, which glibc treats as a request for executable stacks on most machines. glibc 2.39 defaults to a non-executable stack on 64-bit PowerPC, 64-bit Arm, RISC-V and LoongArch, so a missing header is not reported there | medium |
+| `writable-executable-segment` | a `LOAD` segment is both writable and executable | medium |
+| `no-relro` | no `GNU_RELRO` program header covers any bytes | low |
+| `partial-relro` | RELRO is present and the file has procedure linkage table relocations (`JMPREL`), but no `BIND_NOW`, `DF_BIND_NOW` or `DF_1_NOW`, so the linker left the function addresses in `.got.plt` writable | low |
+| `no-stack-protector` | the file imports functions, but no dynamic symbol is `__stack_chk_fail`, `__stack_chk_guard` or `__intel_security_cookie` | low |
+| `no-fortify` | the file needs glibc's `libc.so.6` and imports functions that glibc 2.39 can check, such as `memcpy` or `strcpy`, but no `__*_chk` function | low |
+
+When a header appears twice, the last one counts, as in the kernel and the GNU
+loader. Each finding points at the file, with its path relative to the scanned
+folder, a null line and the rule as its pattern ID. There is no source snippet. The
+verification facts give the ELF class, byte order, machine and type, and the
+values the rule read, such as the `GNU_STACK` flags or up to 12 of the imported
+functions that FORTIFY could check. Findings map to A05 Security Misconfiguration
+and stay suspected: missing hardening makes other bugs easier to exploit but is not
+a vulnerability on its own.
+
+A folder scan examines every regular file below it, up to `--max-files` (default
+10,000, at most 100,000), and skips files that are not ELF executables or shared
+libraries, such as object files, core files and separate debug files, whose code
+sections are empty, as `objcopy --only-keep-debug` writes them. Each folder is
+opened through the folder above it and symbolic links are never followed, also when
+a folder is swapped for a link during the scan. Links are skipped without a note,
+because library folders hold many version links whose targets are scanned anyway.
+`.git`, `.venv`, `venv`, `node_modules` and `__pycache__` are skipped, but `build`
+and `dist` folders are scanned. A folder or file that cannot be read is an error,
+and the scan goes on with the rest. Bytes of a file name that are not UTF-8 are
+stored as `\xNN` escapes. A single file must start with the ELF magic number, or the
+command exits 1.
+
+The stack protector and FORTIFY checks read the dynamic symbol table. They skip Go
+programs, found by a `.go.buildinfo`, `.note.go.buildid` or `.gopclntab` section,
+and Rust programs, because neither language uses these C mechanisms. A Rust program
+is found by `rustc version` in its `.comment` section or, as distribution packages
+often strip that section, by two texts of the Rust standard library in its `.rodata`
+section: the `RUST_BACKTRACE` variable name and a `library/std/src/` source path.
+That section is searched only when a symbol check would report the file. A static
+Go program is not checked for RELRO either, as it has no global offset table to
+protect. Programs that are statically linked or import no functions, and files whose
+section headers or dynamic symbol table cannot be read, get a scan limitation such
+as `Stack protector and FORTIFY not checked, statically linked: bin/tool`, which
+leaves the scan partial. A shared library that imports no functions is not checked
+for them, without a note. Only files that name glibc's `libc.so.6` among their
+needed libraries are judged for FORTIFY. Static PIE programs and programs for the
+musl loader resolve every function at startup, but without `-z now` the linker still
+leaves the function addresses in `.got.plt` writable, so they are reported for
+partial RELRO like others.
+
+Both symbol checks infer the build from what the linker kept. A function gets a
+stack canary only when the chosen option asks for one, and `-fstack-protector-strong`
+skips functions without arrays or address-taken locals, so a small program built
+with it can be reported. A program built with FORTIFY can be reported when no call
+had a buffer size known at compile time. A program that mixes C or C++ with Rust
+code, such as Chromium, counts as Rust and is not checked. Debug information and
+recorded compiler options are not read. Malformed files are errors with a fixed
+reason, such as `Cannot analyze bin/tool: the dynamic segment is empty.`, and leave
+the scan partial, or failed when nothing was analyzed. Reads stop at the Linux
+loader's 64 KiB of program headers, 1 MiB of dynamic entries, 64 KiB of `.comment`
+and 64 MiB for each section header, symbol and string table and for the `.rodata`
+search. Names are compared up to 256 bytes, so a crafted string table cannot make
+each lookup copy more.
 
 ## Reproduce the portfolio demo
 

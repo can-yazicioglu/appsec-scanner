@@ -27,12 +27,15 @@ scans(id)`, `fingerprint TEXT NOT NULL` (internal SHA256 identity),
 Suspected means manual review required, including **all** SAST findings.
 
 OWASP object: `edition: "2021"`, `category: "A03:2021"`, `name: "Injection"`
-(other mappings documented in README). No mixing editions.
+(other mappings documented in README). Accepted categories are A01, A03, A05 and
+A07 of 2021. No mixing editions.
 
 Location has all keys: `kind` (`DAST`/`SAST`), `url`, `method`, `parameter`,
 `input_location` (`query`/`form`/`json`/null), `file_path`, `line`, `pattern_id`.
 Except kind, all may be null. DAST uses URL, uppercase HTTP method, optional
 parameter/input location. SAST uses source-relative POSIX path, 1-based integer
+line and rule pattern ID. Binary hardening findings, whose check IDs start with
+`binary.`, are SAST findings about a whole file: scan-relative POSIX path, null
 line and rule pattern ID. Unavailable or inapplicable = JSON null, never an empty
 string or invented value.
 

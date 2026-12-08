@@ -29,7 +29,8 @@ and limitations; zero findings does not imply a clean assessment.
 
 Severity describes potential impact. Confidence describes verification:
 `confirmed` has recorded verification; `suspected` requires manual review.
-Every SAST finding remains suspected. Finding detail includes the location,
+Every SAST finding remains suspected, and binary hardening findings show their
+file without a line number. Finding detail includes the location,
 OWASP edition/category, observations, verification facts, reproduction steps,
 remediation, and available redacted request/response or source evidence.
 Unavailable or inapplicable values remain null in exported records.

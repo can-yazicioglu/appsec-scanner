@@ -19,7 +19,7 @@
 
 {% macro location_summary(location) -%}
   {%- if location.kind == "SAST" -%}
-    <span class="kind">SAST</span> <code class="path">{{ location.file_path }}:{{ location.line }}</code>
+    <span class="kind">SAST</span> <code class="path">{{ location.file_path }}{% if location.line is not none %}:{{ location.line }}{% endif %}</code>
     <span class="subtle">rule <code>{{ location.pattern_id }}</code></span>
   {%- else -%}
     <span class="kind">{{ location.method }}</span> <code class="url">{{ location.url }}</code>

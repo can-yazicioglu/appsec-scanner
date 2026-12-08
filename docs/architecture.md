@@ -11,6 +11,8 @@ flowchart LR
     Checks --> Evidence[Classification and minimal evidence]
     Source[Explicit local source] --> SAST[Lightweight SAST rules]
     SAST --> Evidence
+    Binaries[Explicit local ELF files] --> Hardening[ELF hardening checks]
+    Hardening --> Evidence
     Evidence --> Redaction[Redaction and normalization]
     Redaction --> Store[SQLite repository]
     Store --> Export[Versioned JSON exporter]
