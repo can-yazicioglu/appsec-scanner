@@ -5,11 +5,14 @@ import bisect
 import io
 import os
 import re
+import stat
 import tokenize
 import unicodedata
+from contextlib import closing
 from pathlib import Path
 
 from .models import display_path, finding, location
+from .walk import FILE, Entry, read_at_most, walk
 
 SQL_WORD = re.compile(r"\b(SELECT|INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b", re.I)
 SECRET_NAME = re.compile(
@@ -1154,19 +1157,21 @@ def source_language(path):
     return "cpp" if suffix in (".C", ".H") else LANGUAGES.get(suffix.lower())
 
 
-def source_files(root, languages=DEFAULT_LANGUAGES):
+def source_files(root, languages, errors, limitations):
+    """Yield an Entry for the file root, or for each file under the folder root whose
+    extension belongs to one of languages, links and files that are not regular included.
+
+    See appsec.walk.walk for how folders are opened, which links are left out, and how
+    folders that cannot be read or lie too deep are noted while the walk goes on.
+    """
     if root.is_file():
-        yield root
+        yield Entry(root.name, FILE, os.fspath(root))
         return
-
-    def fail(error):
-        raise error
-
-    for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail):
-        dirs[:] = sorted(d for d in dirs if d not in IGNORE_DIRS and not (Path(directory) / d).is_symlink())
-        for name in sorted(files):
-            if source_language(name) in languages:
-                yield Path(directory) / name
+    # Closing this generator closes the walk and its folders at once.
+    with closing(walk(root, IGNORE_DIRS, errors, limitations)) as entries:
+        for entry in entries:
+            if source_language(entry.path) in languages:
+                yield entry
 
 
 def run_source_scan(
@@ -1202,27 +1207,42 @@ def run_source_scan(
         or not 1 <= max_total_bytes <= 100_000_000
     ):
         raise ValueError("Invalid source scan bounds")
+    base = root if root.is_dir() else root.parent
     scan_id = repository.start_scan(display_path(str(supplied)), "SAST")
     errors, limitations, scanned, total = [], [], 0, 0
+    entries = source_files(root, selected, errors, limitations)
     try:
-        for index, path in enumerate(source_files(root, selected)):
+        for index, entry in enumerate(entries):
             if index >= max_files:
                 limitations.append("Source file count limit reached.")
                 break
-            relative = display_path(path.relative_to(root if root.is_dir() else root.parent).as_posix())
-            if (
-                path.is_symlink()
-                or not path.is_file()
-                or not path.resolve().is_relative_to(root if root.is_dir() else root.parent)
-            ):
+            relative = display_path(entry.path)
+            if entry.kind != FILE:
                 limitations.append(f"Skipped symlink/nonregular source: {relative}")
                 continue
             try:
-                if path.stat().st_size > max_file_bytes:
+                # A file found by path, as on Windows, can lead outside the folder through a
+                # folder swapped for a link or junction after it was listed. Checking where
+                # the path leads just before the open keeps that window short.
+                if entry.dir_fd is None and not Path(os.path.realpath(entry.name)).is_relative_to(base):
+                    limitations.append(f"Skipped symlink/nonregular source: {relative}")
+                    continue
+                # Where the system allows, the open does not follow a link or wait for a
+                # FIFO writer, and the file is judged by what was opened.
+                fd = entry.open()
+                try:
+                    info = os.fstat(fd)
+                    regular = stat.S_ISREG(info.st_mode)
+                    small = info.st_size <= max_file_bytes
+                    raw = read_at_most(fd, max_file_bytes + 1) if regular and small else b""
+                finally:
+                    os.close(fd)
+                if not regular:
+                    limitations.append(f"Skipped symlink/nonregular source: {relative}")
+                    continue
+                if not small:
                     limitations.append(f"Skipped oversized source: {relative}")
                     continue
-                with path.open("rb") as stream:
-                    raw = stream.read(max_file_bytes + 1)
                 if len(raw) > max_file_bytes:
                     limitations.append(f"Source grew beyond byte limit: {relative}")
                     continue
@@ -1232,7 +1252,7 @@ def run_source_scan(
                     break
                 # A UTF-8 byte order mark is not source text, and ast.parse rejects it.
                 text = raw.decode("utf-8-sig")
-                language = source_language(path)
+                language = source_language(entry.path)
                 spans = None
                 if language == "python":
                     patterns = python_patterns(text)
@@ -1300,6 +1320,8 @@ def run_source_scan(
         # Record the stop instead of a completed scan. The message can quote source text.
         errors.append(f"Source scan stopped by an unexpected {type(exc).__name__}; source detail withheld.")
     finally:
+        # Close the folders that an early stop left open.
+        entries.close()
         status = (
             ("partial" if scanned else "failed") if errors else ("partial" if limitations else "completed")
         )

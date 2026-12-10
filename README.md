@@ -213,8 +213,20 @@ code in its substitutions. Evidence quotes the reported line. Lines end at LF or
 CRLF, and in Python also at a lone CR, as Python counts them. Form feeds and
 Unicode line separators such as U+2028 do not end a line, so they do not move
 evidence or its masks to another line.
-Symlinks are skipped; `.git`, `.venv`, `venv`, `node_modules`, build directories
-and Python caches are excluded. Default bounds: 500 files, 1 MB/file, 10 MB total;
+`.git`, `.venv`, `venv`, `node_modules`, build directories and Python caches are
+excluded, and so are links to folders. Folders are opened through the folder above
+them and files through their folder, so symbolic links are not followed, also when a
+folder or file is swapped for a link during the scan. Other links, FIFOs, sockets
+and devices whose names have a supported extension are skipped with a limitation,
+which leaves the scan partial. A folder that cannot be opened or listed and a file
+that cannot be read are errors, and the scan goes on with the rest. Folders more
+than 100 levels below the scanned folder are skipped with one limitation. On
+Windows, where Python cannot open a file through its folder, folders are listed and
+files opened by path. Links and junctions are skipped when their folder is listed. A
+folder swapped for one after that is still listed, but each file is checked just
+before it is opened, and a file whose path leads outside the scanned folder is
+skipped with a limitation. Only a link swapped in between that check and the open
+can still be read through. Default bounds: 500 files, 1 MB/file, 10 MB total;
 CLI flags can adjust them. Supported extensions: `.py`, `.js`, `.mjs`, `.cjs`, and
 the C and C++ extensions listed below. Parse/read errors, unexpected internal errors
 and reached limits produce failed/partial status. UTF-8 source only, with or without
@@ -317,7 +329,9 @@ appsec binary-scan /usr/bin/ssh
 compiler and linker hardening, as checksec and Debian's `hardening-check` do. It
 reads the ELF header, program headers, dynamic section, section headers and dynamic
 symbol table of each file with bounded reads, in Python and without other tools.
-Files are never loaded, linked or run. 32 and 64-bit files of either byte order are
+Files are never loaded, linked or run. Binary scans read files with `os.pread` and
+open them through their folder, so they run on Linux, macOS and other Unix systems,
+and on Windows the command exits 1. 32 and 64-bit files of either byte order are
 read for any machine. The rules describe Linux user programs. Kernel images,
 firmware and other bare-metal files are judged by the same rules, so their findings
 may not apply.
@@ -350,7 +364,8 @@ a folder is swapped for a link during the scan. Links are skipped without a note
 because library folders hold many version links whose targets are scanned anyway.
 `.git`, `.venv`, `venv`, `node_modules` and `__pycache__` are skipped, but `build`
 and `dist` folders are scanned. A folder or file that cannot be read is an error,
-and the scan goes on with the rest. Bytes of a file name that are not UTF-8 are
+and the scan goes on with the rest. Folders more than 100 levels below the scanned
+folder are skipped with one limitation. Bytes of a file name that are not UTF-8 are
 stored as `\xNN` escapes. A single file must start with the ELF magic number, or the
 command exits 1.
 

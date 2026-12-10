@@ -9,10 +9,12 @@ rule looked for, never other file content.
 import os
 import stat
 import struct
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .models import display_path, finding, location
+from .walk import DESCRIPTORS, FILE, FILE_FLAGS, walk
 
 ELF_MAGIC = b"\x7fELF"
 # Library directories are scanned on purpose, so build and dist are not skipped here.
@@ -25,11 +27,6 @@ MAX_COMMENT_BYTES = 65_536
 # Longer than any name the checks compare. Cutting names there keeps a crafted string
 # table from making every lookup search and copy megabytes.
 MAX_NAME_BYTES = 256
-# Opens never follow a final link and never wait for a FIFO writer.
-FILE_FLAGS = (
-    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
-)
-DIRECTORY_FLAGS = FILE_FLAGS | getattr(os, "O_DIRECTORY", 0)
 MAX_LISTED_NAMES = 12
 
 ET_EXEC, ET_DYN = 2, 3
@@ -576,66 +573,19 @@ def _symbol_gaps(facts):
     return gaps
 
 
-def _join(folder, name):
-    return f"{folder}/{name}" if folder else name
-
-
-def _listing(fd, folder, errors):
-    """Return the sorted names of the regular files and of the subdirectories of an open directory."""
-    files, folders = [], []
-    try:
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        files.append(entry.name)
-                    elif entry.is_dir(follow_symlinks=False) and entry.name not in IGNORE_DIRS:
-                        folders.append(entry.name)
-                except OSError as error:
-                    name = display_path(_join(folder, entry.name))
-                    errors.append(f"Cannot read {name}: {type(error).__name__}.")
-    except OSError as error:
-        errors.append(f"Cannot read directory {display_path(folder or '.')}: {type(error).__name__}.")
-    return sorted(files), sorted(folders)
-
-
-def binary_files(root, errors):
+def binary_files(root, errors, limitations):
     """Yield (relative path, directory descriptor, name) for each regular file under root.
 
-    Every directory is opened through its parent's descriptor without following a link,
-    so a folder swapped for a link during the scan cannot lead outside root. Files come
-    in name order, the files of a directory before its subdirectories.
+    See appsec.walk.walk for how folders are opened, which links are left out, and how
+    folders that cannot be read or lie too deep are noted while the walk goes on.
+    Where folders are walked by path, as on Windows, the descriptor would be None and
+    the name the whole path, so run_binary_scan does not run there.
     """
-    stack = []
-    try:
-        stack.append([os.open(root, DIRECTORY_FLAGS), "", None])
-    except OSError as error:
-        errors.append(f"Cannot read directory .: {type(error).__name__}.")
-        return
-    try:
-        while stack:
-            fd, folder, folders = frame = stack[-1]
-            if folders is None:
-                files, names = _listing(fd, folder, errors)
-                frame[2] = iter(names)
-                for name in files:
-                    yield _join(folder, name), fd, name
-                continue
-            name = next(folders, None)
-            if name is None:
-                stack.pop()
-                os.close(fd)
-                continue
-            try:
-                child = os.open(name, DIRECTORY_FLAGS, dir_fd=fd)
-            except OSError as error:
-                shown = display_path(_join(folder, name))
-                errors.append(f"Cannot read directory {shown}: {type(error).__name__}.")
-                continue
-            stack.append([child, _join(folder, name), None])
-    finally:
-        for fd, _, _ in stack:
-            os.close(fd)
+    # Closing this generator closes the walk and its folders at once.
+    with closing(walk(root, IGNORE_DIRS, errors, limitations)) as entries:
+        for entry in entries:
+            if entry.kind == FILE:
+                yield entry.path, entry.dir_fd, entry.name
 
 
 def binary_finding(relative, facts, rule, details):
@@ -678,6 +628,9 @@ def run_binary_scan(path, repository, *, max_files=10_000):
     Symbolic links are never followed. Files that are not ELF executables or shared
     libraries are skipped.
     """
+    if not (DESCRIPTORS and hasattr(os, "pread")):
+        # Without them, as on Windows, files could neither be read nor opened safely.
+        raise ValueError("Binary scans need os.pread and folder descriptors, which this system lacks")
     supplied = Path(path).expanduser()
     if supplied.is_symlink() or not supplied.exists() or not (supplied.is_file() or supplied.is_dir()):
         raise ValueError("Binary path must be an explicit existing regular file or directory, not a symlink")
@@ -686,7 +639,7 @@ def run_binary_scan(path, repository, *, max_files=10_000):
     root = supplied.resolve()
     errors, limitations, examined, analyzed = [], [], 0, 0
     if root.is_dir():
-        files = binary_files(root, errors)
+        files = binary_files(root, errors, limitations)
     else:
         fd = os.open(root, FILE_FLAGS)
         try:

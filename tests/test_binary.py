@@ -10,7 +10,7 @@ import tracemalloc
 
 import pytest
 
-from appsec import binary, cli
+from appsec import binary, cli, walk
 from appsec.binary import FORTIFIABLE, MAX_TABLE_BYTES, hardening_gaps, inspect_file, run_binary_scan
 from appsec.dashboard import create_app
 from appsec.models import finding, location, normalize_finding
@@ -509,6 +509,29 @@ def test_a_single_file_swapped_for_a_fifo_is_refused_without_waiting(tmp_path, m
         os.close(real_open(program, os.O_WRONLY | os.O_NONBLOCK))
         worker.join(5)
     assert not blocked and len(refused) == 1
+
+
+def test_folders_too_deep_are_skipped_and_systems_without_pread_are_refused(tmp_path, monkeypatch):
+    files = tmp_path / "bin"
+    write(files, "a/app", build_elf(**NO_PIE))
+    write(files, "a/b/c/tool", build_elf(**NO_PIE))
+    monkeypatch.setattr(walk, "MAX_DEPTH", 2)
+    record, findings = scan(tmp_path, files)
+    assert [f["location"]["file_path"] for f in findings] == ["a/app"]
+    assert record["status"] == "partial" and record["errors"] == []
+    assert record["limitations"] == ["Skipped folders more than 2 levels deep, such as a/b/c."]
+    # Windows has neither, and a binary scan there would walk folders by path.
+    for missing in ("DESCRIPTORS", "pread"):
+        with monkeypatch.context() as patch:
+            if missing == "pread":
+                patch.delattr(binary.os, "pread")
+            else:
+                patch.setattr(binary, "DESCRIPTORS", False)
+            for target in (files, files / "a" / "app"):
+                with pytest.raises(ValueError, match="need os.pread and folder descriptors"):
+                    scan(tmp_path, target)
+    with Repository(tmp_path / "db" / "store.db") as repository:
+        assert len(repository.list_scans()) == 1
 
 
 def test_file_names_that_are_not_utf8_are_stored_escaped(tmp_path):
