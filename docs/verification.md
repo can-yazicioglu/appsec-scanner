@@ -406,6 +406,83 @@ against glibc, because neither C library is installed for them. The default stac
 of programs without a `GNU_STACK` header on RISC-V, LoongArch and 64-bit PowerPC
 comes from the glibc 2.39 and Linux sources, not from those machines.
 
+## Unreleased source walk fixes, 2026-12-10
+
+Local Python 3.13.18, 3.12.3 and 3.11.18. `pytest -q` → **254 passed**, 3 skipped on
+each (228 passed and 2 skipped before, the file permission tests skip as root), 27
+of the tests new. `ruff check appsec tests examples` → clean. `git diff --check` →
+clean. Without root's permission override (`setpriv` dropping `CAP_DAC_OVERRIDE`
+and `CAP_DAC_READ_SEARCH`), the suite on 3.12 → **256 passed**, 1 skipped.
+
+On main, a folder that the scanning user cannot open stopped `appsec source-scan`
+with `Source traversal failed: PermissionError`. A tree of `app.py`, `data/` with
+mode 000, `src/server.py` and `web/main.js`, scanned without root's override, gave
+main one finding in `app.py`. The new code reports `Cannot read directory data:
+PermissionError.`, finds all three files and exits 2 for the partial scan. The
+dashboard shows that error and the three findings, and its export equals the CLI's
+apart from its time stamp.
+
+Of the new tests, 11 fail on main's `appsec/sast.py` and `appsec/binary.py` as root
+and 12 without root's override. The tests of a file swapped for a link or a FIFO
+fail there only because main never calls the hooked `os.open`, so a separate script
+showed both faults on main. With `Path.open` hooked to swap `app.py` for a link to a
+file outside the scanned folder just before main opened it, main reported that
+file's `eval(outside_secret)` under `app.py` and ended completed. With a FIFO swapped
+in, main waited until a writer came. The new code reports `Cannot analyze app.py:
+OSError` for the link and skips the FIFO with a limitation. Each of 23 variants that
+drops or changes one part of the change made a test fail: the `O_NOFOLLOW` and
+`O_NONBLOCK` flags, recording a folder or entry that cannot be read instead of
+stopping, junctions with and without `DirEntry.is_junction`, links to folders,
+links that cannot be looked through, the ignored folders, the depth limit, its level
+and its single note, closing folders when the walk stops early or a limit ends the
+scan, files before subfolders, the regular file check, the size of the opened file,
+the kind check, the check of where a path leads when files are opened by path, and
+the refusal of binary scans without `os.pread`.
+
+An independent review found six problems. All were fixed before the commit:
+
+* A link to a folder whose name has a supported extension, such as
+  `vendor/chart.js`, gave a limitation and a partial scan, where main skipped it
+  without one. Links are now looked through with a stat, as `os.walk` does, and
+  links to folders are left out.
+* The walk keeps one folder open for each level. Without a limit it failed at
+  level 252 of a 300-level tree with the 256 open files that macOS allows by
+  default, at level 1,020 of a 1,500-level tree with 1,024, and at level 19,996 of a
+  25,000-level tree with 20,000, where it took 406 MB. Main read the first two trees
+  completely and stopped the third at the path length limit with `Source traversal
+  failed: OSError`. Folders more than 100 levels deep are now skipped with one
+  limitation, so each of these trees is read down to level 100 in 18 MB.
+* On Windows, binary scans would have walked folders by path without checking where
+  a file leads, and then failed at `os.pread`. They now exit 1 there before reading
+  anything.
+* Comments, the README and the changelog said that no link is followed also on
+  Windows. They now say what Windows does.
+* The type of the scanned folder was read after the scan record was created and
+  outside the error handling, so a folder that became unreadable at that moment would
+  leave the scan unfinished. It is now read before.
+* A test claimed that the size check uses the opened file, but a variant that read
+  the size by name passed it. The test now gives the name to a small file once the
+  large one is open.
+
+Comparison with main: with 10,000 files, 10 MB per file and 100 MB in all, old and
+new code gave identical findings, every field apart from IDs and time stamps, and
+identical statuses, errors, limitations and scopes for this repository,
+`tests/fixtures/source`, a 45-file corpus from an earlier run,
+`/usr/lib/python3.12`, `/usr/lib/python3.13` and Node 22's global `node_modules`
+with the default languages, and for `tests/fixtures/native`, `/usr/include` and a C
+corpus of BusyBox, Git, Lua, OpenSSH and the Juliet suite with C and C++.
+Single-file scans of the two source fixtures, `subprocess.py` and `stdio.h`, a scan
+of `examples`, and `appsec binary-scan` of `/usr/bin` (101 findings), `/usr/sbin`,
+`/usr/lib/x86_64-linux-gnu` (720 findings) and `/usr/bin/ls` matched too. Medians of
+three alternating rounds, before and after: `/usr/include` 14.98 s and 13.41 s, the
+C corpus 15.23 s and 13.54 s, `/usr/lib/python3.12` 5.52 s and 5.60 s, and the
+45-file corpus 6.78 s and 6.89 s.
+
+Not verified here: Windows. The path walk that Windows uses ran on Linux in the
+tests, and junctions were checked with stand-ins for `DirEntry` on Python 3.11 and
+3.12. macOS and the BSDs, where a folder swapped for a link fails its open with
+`ELOOP` instead of Linux's `ENOTDIR`, were not run.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
