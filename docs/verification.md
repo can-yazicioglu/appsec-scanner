@@ -483,6 +483,73 @@ tests, and junctions were checked with stand-ins for `DirEntry` on Python 3.11 a
 3.12. macOS and the BSDs, where a folder swapped for a link fails its open with
 `ELOOP` instead of Linux's `ENOTDIR`, were not run.
 
+## Unreleased SARIF export, 2026-12-13
+
+Local Python 3.13.18, 3.12.3 and 3.11.18. `pytest -q` → **304 passed**, 3 skipped on
+each (254 passed and 3 skipped before), 50 of the tests new in `tests/test_sarif.py`.
+`ruff check appsec tests examples` → clean. `git diff --check` → clean.
+
+Without the change, the new test file fails at collection because `appsec.sarif` does
+not exist. With the new module but main's `appsec/cli.py`, the 10 CLI tests fail and
+the other 40 pass. Of 49 variants that each drop or change one part of the change, 48
+made a test fail, and the other one gives the same output. They cover the success
+flag, levels and scores, the suspected note, the GUID check, the line region,
+notifications, CWE and OWASP tags, rule names and texts, the base ID, the path prefix
+and its checks, percent-encoding of file paths and of each part of a URL, the IPv6,
+port and scheme checks, `endTimeUtc` of an unfinished scan, and the CLI's refusals and
+the format and prefix it passes to each command.
+
+End to end, 14 CLI scans wrote SARIF with `--output`: the source fixture (6
+findings), its single file `insecure.py` (3), `tests/fixtures/native` with C and C++
+(15), a folder of 7 files whose names hold spaces, `#`, `%`, `?`, `:`, brackets,
+braces, a backslash, non-ASCII letters and non-UTF-8 bytes, the same folder with
+`--path-prefix 'tools/x y/'` and with `--max-files 2` (partial, exit 2), a folder with
+an undecodable file (partial, one error notification), an empty folder (partial), this
+repository (15), `binary-scan` of `/usr/bin` (101), `/usr/bin/ls` (0) and
+`/usr/lib/x86_64-linux-gnu` with `--max-files 3000` (720), a web scan of the lab with
+`--verify-xss` on four endpoints (4) and the IDOR fixture (1). `export --format sarif`
+of each scan gave the same file as its `--output`, given the prefix again where the
+scan had one. All 28 logs pass the SARIF 2.1.0 schema from SchemaStore with format
+checks (jsonschema 4.26). Microsoft's SARIF Multitool 5.10.0 with its SARIF and GitHub
+rules reports no errors, only SARIF2017 warnings that binary and web results have no
+region. Read the way the GitHub upload action reads them, percent-decoded from the
+repository root, the file URIs of this repository's scan and of the prefixed scan all
+name their files, apart from the non-UTF-8 name. The three README commands ran, and
+their logs pass the same checks.
+
+Main and the new code gave the same JSON export, apart from IDs and time stamps, for
+the source and native fixtures, the folder of odd names, the undecodable file and
+`/usr/bin`, and `export` gives the same JSON with and without `--format json`. The
+GitHub facts in the README come from GitHub's documentation and the source of
+`github/codeql-action`: relative paths are read from the repository root, the upload
+action fingerprints only results with a line, and an upload whose location URIs use
+another scheme than its `file:` checkout URI is rejected.
+
+An independent review found five problems. All were fixed before the commit:
+
+* A completed web scan exited 1 with `configuration/storage error (ValueError)` and
+  wrote no log when redaction had reached the host or port of a stored URL. Cookie
+  values are registered as secrets, so a target that sets a cookie whose value is `0`
+  stores `http://127.[REDACTED].[REDACTED].1:PORT/sql`, which Python's URL parser
+  refuses. Web URLs are now split by the pattern of RFC 3986 appendix B and each part
+  is percent-encoded. 120,000 fuzzed URLs all came out as URI references by the
+  grammar of the `rfc3987` package, and 1,500 fuzzed stored scans, with 442 web
+  results whose host or port was redacted, exported without error and passed the
+  schema.
+* A percent sign that started no escape and a non-ASCII host stayed in the URI, which
+  made it invalid. Both are now encoded.
+* The README said that the upload action gives every result a fingerprint. Binary
+  results have no line, so they get none, and the README now says so.
+* A file name that is not UTF-8 keeps its stored `\xNN` escapes, so its URI names no
+  file. This is now documented.
+* No test caught a null `endTimeUtc`, a scan command that dropped `--path-prefix`, a
+  rule that took the severity of its first finding, or a stored rule text over 1024
+  characters. Tests now do.
+
+Not verified here: an upload to GitHub code scanning. How GitHub shows binary results
+without a line, and whether it imports a log whose invocation did not succeed, which
+its upload action sends for failed runs, were not seen.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
@@ -514,5 +581,7 @@ tests, and junctions were checked with stand-ins for `DirEntry` on Python 3.11 a
   with Rust are not checked for them. Debug information and recorded compiler
   options are not read, kernel images and firmware are judged by the rules for
   Linux programs, and PE and Mach-O files are not supported.
+* SARIF logs carry web findings as URLs, which GitHub code scanning does not accept,
+  and binary findings without a line, which its upload action does not fingerprint.
 * Dashboard is a local read-only companion, without user accounts or scan launch.
   PortSwigger integration is deferred beyond v0.4.
