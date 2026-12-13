@@ -109,3 +109,57 @@ CLI writes UTF-8 JSON with indentation and newline. Dashboard uses same function
 at `/scans/<id>/export.json`; missing IDs produce HTTP 404. Export errors are not
 silently converted to empty scans. Dashboard creates no scans and performs no
 updates. Factory: `appsec.dashboard.create_app(database_path)`.
+
+## SARIF export (unreleased)
+
+`from appsec.sarif import export_sarif, sarif_log`
+
+`export_sarif(repository, scan_id, *, path_prefix=None, severity=None, owasp_category=None, confidence=None, check_id=None) -> dict`
+returns a SARIF 2.1.0 log of one stored scan. `sarif_log(envelope, *, path_prefix=None)`
+builds it from the `export_scan` envelope with the same filters, so it holds the
+same redacted findings. Errors are those of `export_scan`, plus
+`InvalidPathPrefixError`, a ValueError, for a prefix that is not a string, is
+absolute, starts with a Windows drive or holds a `..` segment. The prefix is
+checked before the scan is read. `dumps_export(log)` writes it like the JSON
+export. The log adds no time of its own, so two logs of the same scan and filters
+are equal. The JSON export above is unchanged and stays the CLI default. The CLI
+writes SARIF with `--format sarif` on `export`, and on `scan`, `source-scan` and
+`binary-scan` together with `--output`. It refuses `--path-prefix` without
+`--format sarif`, an invalid prefix and a scan command with `--format sarif` but no
+`--output`, with exit 1 before it opens the database.
+
+One run holds the scan:
+
+* `tool.driver`: name `AppSec Scanner`, `semanticVersion` (the package version),
+  `informationUri` and one rule for each check ID with results, sorted by ID, which
+  `ruleIndex` counts in. A rule has a Pascal-case `name`, the title as
+  `shortDescription`, the description as `fullDescription` and the remediation as
+  `help`. Web rules, whose titles depend on the confidence, have fixed texts. The
+  highest severity among the rule's findings gives `defaultConfiguration.level` and
+  `properties.security-severity` (critical 9.5, high 8.0, medium 5.5, low 2.0,
+  none for informational). `properties.tags` holds `security`, `OWASP-<category>`
+  and `external/cwe/cwe-NNN` for the CWE IDs that README lists.
+* `invocations[0]`: `executionSuccessful` is true only for `completed`.
+  `startTimeUtc` and, once finished, `endTimeUtc` are the scan's times. Errors become
+  `error` and limitations `warning` notifications, in stored order.
+* `results`, in export order: `ruleId`, `ruleIndex`, `level` from the finding's
+  severity (critical and high `error`, medium `warning`, low and informational
+  `note`), `message.text`, one location, `guid` (the finding ID when it is a UUID)
+  and `properties` with `severity` and `confidence`. The message is the title, then
+  for web findings the parameter, method and URL, and for suspected findings
+  `Suspected, manual review required.`
+* SAST and binary locations: the optional prefix and the scan-relative path, each
+  segment percent-encoded, as `artifactLocation.uri` with `uriBaseId` `%SRCROOT%`,
+  which `originalUriBaseIds` describes. `\xNN` escapes of a name that is not UTF-8
+  stay as they are stored. `region.startLine` is the line. Binary findings have no
+  region. DAST locations: the redacted URL as a valid URI, split by the pattern of
+  RFC 3986 appendix B because redaction can reach its host or port, with each part
+  percent-encoded where a URI needs it. A bracketed IPv6 address, a numeric port and
+  existing escapes are kept. `webRequest` holds the stored URL and the method.
+* `run.properties`: `scanId`, `scanType`, `scope`, `status` and the export
+  `filters`.
+
+Left out: export and finding times, evidence, reproduction steps, snippets,
+`webResponse`, fingerprints (the GitHub upload action computes them from the source
+files for results with a line, so binary results get none) and `automationDetails`.
+Later versions may add properties. Existing ones keep their meaning.

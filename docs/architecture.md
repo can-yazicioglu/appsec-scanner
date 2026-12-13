@@ -18,6 +18,7 @@ flowchart LR
     Store --> Export[Versioned JSON exporter]
     Store --> Dashboard[Read-only Flask dashboard]
     Export --> Dashboard
+    Export --> Sarif[SARIF 2.1.0 log]
 ```
 
 `config.py` validates explicit scope and limits before discovery. `scope.py` is
@@ -42,6 +43,8 @@ Checks return structured dictionaries rather than writing SQL. Persistence
 normalizes, redacts and merges them by per-scan location/check identity. Confirmed
 evidence cannot be downgraded by a later suspected probe. Stored data is the
 single source for CLI exports and dashboard views; CL never writes SQL.
+`sarif.py` builds its SARIF log from the JSON export envelope, so both formats hold
+the same redacted findings and filters.
 
 Budget timeouts are cooperative: the wall-clock budget is checked before each
 request and request read timeouts apply to network inactivity. A response can

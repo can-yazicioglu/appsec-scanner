@@ -7,12 +7,14 @@ from .binary import run_binary_scan
 from .config import ScanConfig, load_json
 from .exporter import dumps_export, export_scan
 from .repository import Repository
+from .sarif import InvalidPathPrefixError, export_sarif, path_prefix_parts
 from .sast import SOURCE_LANGUAGES, run_source_scan
 from .scanner import run_scan
 
+EXPORT_FORMATS = ("json", "sarif")
 
-def write_json(value, path=None):
-    text = dumps_export(value)
+
+def write_text(text, path=None):
     if path:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(text, encoding="utf-8")
@@ -20,10 +22,21 @@ def write_json(value, path=None):
         print(text, end="")
 
 
-def report(repository, scan_id, output):
+def write_json(value, path=None):
+    write_text(dumps_export(value), path)
+
+
+def export_text(repository, scan_id, export_format="json", path_prefix=None):
+    """Return a stored scan as the text of its export in the chosen format."""
+    if export_format == "sarif":
+        return dumps_export(export_sarif(repository, scan_id, path_prefix=path_prefix))
+    return dumps_export(export_scan(repository, scan_id))
+
+
+def report(repository, scan_id, output, export_format="json", path_prefix=None):
     """Write the optional export, print the scan summary and return the exit code."""
     if output:
-        write_json(export_scan(repository, scan_id), output)
+        write_text(export_text(repository, scan_id, export_format, path_prefix), output)
     scan = repository.get_scan(scan_id)
     print(
         json.dumps(
@@ -31,6 +44,38 @@ def report(repository, scan_id, output):
         )
     )
     return 0 if scan["status"] == "completed" else 2
+
+
+def add_format_options(command):
+    command.add_argument(
+        "--format",
+        dest="export_format",
+        choices=EXPORT_FORMATS,
+        default="json",
+        help="Export format: json (default) or sarif, SARIF 2.1.0 for GitHub code scanning",
+    )
+    command.add_argument(
+        "--path-prefix",
+        help="With --format sarif, a folder to put in front of each file path, "
+        "such as the scanned folder's path in its repository",
+    )
+
+
+def format_problem(args):
+    """Return why the export options cannot be used together, or None.
+
+    The text names options only, never their values.
+    """
+    if args.path_prefix is not None:
+        if args.export_format != "sarif":
+            return "--path-prefix needs --format sarif."
+        try:
+            path_prefix_parts(args.path_prefix)
+        except InvalidPathPrefixError as exc:
+            return f"--path-prefix: {exc}"
+    if args.command != "export" and not args.output and args.export_format != "json":
+        return f"--format {args.export_format} needs --output, because {args.command} prints only a summary."
+    return None
 
 
 def parser():
@@ -62,10 +107,12 @@ def parser():
         scan.add_argument("--" + name, type=int)
     for name in ("max-seconds", "timeout"):
         scan.add_argument("--" + name, type=float)
-    scan.add_argument("--output", help="Also export this scan as JSON")
+    scan.add_argument("--output", help="Also export this scan, as JSON unless --format says otherwise")
+    add_format_options(scan)
     export = commands.add_parser("export", help="Export a persisted scan")
     export.add_argument("scan_id")
     export.add_argument("--output")
+    add_format_options(export)
     commands.add_parser("scans", help="List recent scans")
     source = commands.add_parser(
         "source-scan", help="Review explicit local Python, JavaScript, C or C++ source without executing it"
@@ -82,6 +129,7 @@ def parser():
     source.add_argument("--max-file-bytes", type=int, default=1_000_000)
     source.add_argument("--max-total-bytes", type=int, default=10_000_000)
     source.add_argument("--output")
+    add_format_options(source)
     binary = commands.add_parser(
         "binary-scan",
         help="Check local ELF executables and shared libraries for missing hardening without running them",
@@ -94,6 +142,7 @@ def parser():
         help="Regular files to examine in a directory (default 10000)",
     )
     binary.add_argument("--output")
+    add_format_options(binary)
     dashboard = commands.add_parser("dashboard", help="Serve the read-only local dashboard")
     dashboard.add_argument("--host", default="127.0.0.1")
     dashboard.add_argument("--port", type=int, default=5000)
@@ -102,6 +151,10 @@ def parser():
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    problem = format_problem(args) if hasattr(args, "export_format") else None
+    if problem:
+        print(f"appsec: {problem}", file=sys.stderr)
+        return 1
     try:
         if args.command == "dashboard":
             from .dashboard import create_app
@@ -118,10 +171,10 @@ def main(argv=None):
                     max_file_bytes=args.max_file_bytes,
                     max_total_bytes=args.max_total_bytes,
                 )
-                return report(repository, scan_id, args.output)
+                return report(repository, scan_id, args.output, args.export_format, args.path_prefix)
             if args.command == "binary-scan":
                 scan_id = run_binary_scan(args.path, repository, max_files=args.max_files)
-                return report(repository, scan_id, args.output)
+                return report(repository, scan_id, args.output, args.export_format, args.path_prefix)
             if args.command == "scan":
                 values = load_json(args.config) if args.config else {}
                 for key in ScanConfig.__dataclass_fields__:
@@ -134,9 +187,12 @@ def main(argv=None):
                     values["auth"] = load_json(args.auth)
                 if args.endpoint:
                     values["endpoints"] = [*values.get("endpoints", []), *({"url": u} for u in args.endpoint)]
-                return report(repository, run_scan(ScanConfig(**values), repository), args.output)
+                scan_id = run_scan(ScanConfig(**values), repository)
+                return report(repository, scan_id, args.output, args.export_format, args.path_prefix)
             if args.command == "export":
-                write_json(export_scan(repository, args.scan_id), args.output)
+                write_text(
+                    export_text(repository, args.scan_id, args.export_format, args.path_prefix), args.output
+                )
             elif args.command == "scans":
                 write_json(repository.list_scans())
         return 0

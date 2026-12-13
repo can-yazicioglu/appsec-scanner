@@ -41,6 +41,7 @@ A portfolio and learning project with explicitly documented coverage.
 | Source analysis | Python/JavaScript SQL construction, eval, secret-like literals. Opt-in C/C++ shell commands and format strings built from non-literal values, and buffer copies, writes and reads without a size limit | Suspected findings; source is never executed |
 | Binary hardening | ELF executables and shared libraries without PIE, a non-executable stack, RELRO, immediate binding, a stack protector or FORTIFY_SOURCE | Suspected findings read from ELF headers. Files are never run |
 | Dashboard | Stored scans, findings, filters, JSON exports | Local, read-only SQLite access |
+| SARIF export | SARIF 2.1.0 logs for GitHub code scanning and other SARIF readers | The same redacted findings as the JSON export, with scan errors and limitations |
 
 ## Quick start
 
@@ -400,6 +401,65 @@ loader's 64 KiB of program headers, 1 MiB of dynamic entries, 64 KiB of `.commen
 and 64 MiB for each section header, symbol and string table and for the `.rodata`
 search. Names are compared up to 256 bytes, so a crafted string table cannot make
 each lookup copy more.
+
+## SARIF export (unreleased)
+
+```sh
+appsec source-scan . --format sarif --output results/appsec.sarif
+appsec source-scan tests/fixtures/source --format sarif --path-prefix tests/fixtures/source --output results/source.sarif
+appsec export SCAN_ID --format sarif --output results/export.sarif
+```
+
+`--format sarif` writes a [SARIF 2.1.0](https://docs.oasis-open.org/sarif/sarif/v2.1.0/sarif-v2.1.0.html)
+log instead of the JSON export, for GitHub code scanning, editors and other tools that
+read SARIF. `export` takes it, and so do `scan`, `source-scan` and `binary-scan` for
+their `--output` file. Without `--output` a scan command refuses it, because the
+command prints only a summary. JSON stays the default. The log holds the same redacted
+findings as the JSON export, one result each, and no time of its own, so exporting a
+scan twice gives the same file.
+
+Each rule with results is listed once. Its ID is the check ID, its name a Pascal-case
+form of it such as `SqlConstruction`, and its texts are the title, description and
+remediation of its findings. Web rules, whose titles depend on the confidence, get one
+description that covers both. Rules carry the tag `security`, the OWASP category such as
+`OWASP-A03:2021`, and the CWE IDs they look for, written as GitHub and CodeQL write them:
+`external/cwe/cwe-089` for SQL construction and SQL injection, `cwe-095` for `eval`,
+`cwe-798` for hardcoded secrets, `cwe-078` for shell commands, `cwe-134` for format
+strings, `cwe-120` for the three buffer size rules and also `cwe-242` for
+`unbounded-read`, which covers `gets`, `cwe-079` for cross-site scripting and `cwe-639`
+for IDOR. Binary rules report a missing protection rather than a weakness and have no
+CWE tag. A finding's severity becomes the result's level: `error` for critical and high,
+`warning` for medium and `note` for low and informational. A rule's highest severity
+gives the `security-severity` score that GitHub sorts alerts by: 9.5 for critical, 8.0
+for high, 5.5 for medium and 2.0 for low. The message of a suspected finding ends with
+`Suspected, manual review required.`, and each result keeps the severity and confidence
+in its properties and the finding ID as its `guid`.
+
+Source findings point at their file and line. Binary findings concern a whole file, so
+they point at the file without a line. Paths stay relative to the scanned folder, or to
+the folder that holds a scanned file, under the base `%SRCROOT%`, and characters that a
+URI cannot hold, such as spaces, are percent-encoded. A file name that is not UTF-8
+keeps the `\xNN` escapes it is stored with, so its URI names no file. GitHub reads a
+relative path from the root of the repository, so scan from that root, as in
+`appsec source-scan .`, or give the scanned folder's path in the repository with
+`--path-prefix`. The scan does not keep the prefix, so give it to `export` again. Web
+findings point at their URL, with the method and parameter in the message. Redaction
+can leave `[REDACTED]` anywhere in a stored URL, even in its host, and that is
+percent-encoded too. GitHub code scanning takes results in files only and rejects an
+upload whose locations are web URLs, so upload the logs of source and binary scans
+there.
+
+The scan's errors become error notifications and its limitations warning notifications,
+and the invocation counts as successful only for a completed scan. The run's properties
+hold the scan ID, type, scope and status and the export filters. To send a log to
+GitHub, upload it with the `github/codeql-action/upload-sarif` action, which also gives
+results with a line the fingerprints that GitHub uses to follow an alert across commits.
+Binary findings get none, and GitHub's documentation warns that results without
+fingerprints can show up as duplicate alerts. Give each upload its own `category` when
+one workflow uploads more than one log. GitHub closes an alert that a later log of the
+same category no longer holds, so upload logs of completed scans only. A partial or
+failed scan exits 2, which stops a workflow job before its later steps unless they are
+set to run anyway.
 
 ## Reproduce the portfolio demo
 
