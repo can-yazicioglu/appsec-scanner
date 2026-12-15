@@ -1,10 +1,13 @@
 """Exact canonical hostname allowlisting, shared by every network path."""
 
 import ipaddress
+from collections.abc import Iterable
 from urllib.parse import urlsplit, urlunsplit
 
+from .errors import InputError
 
-class ScopeError(ValueError):
+
+class ScopeError(InputError):
     pass
 
 
@@ -13,7 +16,11 @@ def hostname(value):
     try:
         return ipaddress.ip_address(value).compressed
     except ValueError:
-        result = value.encode("idna").decode("ascii")
+        try:
+            result = value.encode("idna").decode("ascii")
+        except UnicodeError:
+            # An empty label, as in "a..b", or one longer than 63 characters.
+            result = ""
         if not result or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789.-" for c in result):
             raise ScopeError("Invalid hostname")
         return result
@@ -23,13 +30,19 @@ class Scope:
     def __init__(self, allowed_hosts):
         if not allowed_hosts:
             raise ScopeError("At least one explicit approved host is required")
+        if isinstance(allowed_hosts, str) or not isinstance(allowed_hosts, Iterable):
+            raise ScopeError("allowed_hosts must be a list of hostnames")
         self.hosts = set()
         for value in allowed_hosts:
+            if not isinstance(value, str):
+                raise ScopeError("allowed_hosts must be a list of hostnames")
             if any(c in value for c in "/@?#\\") or value.startswith("*"):
                 raise ScopeError("Allowlist entries must be exact hostnames, without schemes or paths")
             self.hosts.add(hostname(value.strip("[]")))
 
     def require(self, url):
+        if not isinstance(url, str):
+            raise ScopeError("Invalid or unapproved target URL")
         try:
             if any(ord(c) < 33 for c in url) or "\\" in url:
                 raise ScopeError("Ambiguous URL rejected")

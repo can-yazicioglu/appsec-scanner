@@ -2,37 +2,67 @@
 
 from contextlib import ExitStack, closing
 
-from ..auth import authenticate, json_path, resolve_env, validate_auth
+from ..auth import authenticate, check_secret_shape, json_path, resolve_env, validate_auth
+from ..errors import InputError
 from ..http import SafeSession, origin
 from ..models import finding, location
 
 
+def _account_label(index):
+    """Name an account in a message by its place among the accounts, not by its name."""
+    return f"IDOR account {index}"
+
+
+def _known(value, names):
+    """Whether value is one of names, also when it is a value that no name can be."""
+    try:
+        return value in names
+    except TypeError:
+        # An unhashable value, such as a list.
+        return False
+
+
+def check_idor_accounts(config):
+    """Check the accounts of IDOR settings that the IDOR check will not use.
+
+    A scan still keeps the secrets of those accounts out of what it stores, so only the
+    parts that hold them must have the right shape.
+    """
+    if not isinstance(config, dict) or not isinstance(config.get("accounts"), dict):
+        raise InputError("IDOR requires accounts and explicit resources")
+    for index, auth in enumerate(config["accounts"].values(), 1):
+        check_secret_shape(auth, _account_label(index))
+
+
 def validate_idor(scope, target, config):
     if not isinstance(config, dict) or set(config) != {"accounts", "resources"}:
-        raise ValueError("IDOR requires accounts and explicit resources")
+        raise InputError("IDOR requires accounts and explicit resources")
     accounts, resources = config["accounts"], config["resources"]
     if not isinstance(accounts, dict) or len(accounts) != 2:
-        raise ValueError("IDOR requires exactly two isolated accounts")
-    for auth in accounts.values():
-        validate_auth(scope, target, auth)
-        verify = auth.get("verify", {})
-        if not verify.get("identity_path") or verify["identity_path"] not in verify.get("json", {}):
-            raise ValueError("Each IDOR account needs an asserted JSON identity and identity_path")
+        raise InputError("IDOR requires exactly two isolated accounts")
+    for index, auth in enumerate(accounts.values(), 1):
+        validate_auth(scope, target, auth, _account_label(index))
+        verify = auth.get("verify") or {}
+        identity_path = verify.get("identity_path")
+        if not identity_path or not _known(identity_path, verify.get("json", {})):
+            raise InputError("Each IDOR account needs an asserted JSON identity and identity_path")
     if not isinstance(resources, list) or not 1 <= len(resources) <= 30:
-        raise ValueError("IDOR requires 1 to 30 explicit resources")
+        raise InputError("IDOR requires 1 to 30 explicit resources")
     for resource in resources:
+        if not isinstance(resource, dict) or not isinstance(resource.get("url"), str):
+            raise InputError("Each IDOR resource must be a JSON object with a url")
         url = scope.require(resource["url"])
         if origin(url) != origin(target) or resource.get("method", "GET") != "GET":
-            raise ValueError("IDOR supports read-only GET resources on the target origin")
-        if resource.get("owner") not in accounts or resource.get("other") not in accounts:
-            raise ValueError("Unknown resource account")
+            raise InputError("IDOR supports read-only GET resources on the target origin")
+        if not _known(resource.get("owner"), accounts) or not _known(resource.get("other"), accounts):
+            raise InputError("Unknown resource account")
         if resource["owner"] == resource["other"] or resource.get("expected_other") not in ("deny", "allow"):
-            raise ValueError("IDOR needs distinct accounts and explicit other-account outcome")
+            raise InputError("IDOR needs distinct accounts and explicit other-account outcome")
         for key in ("identity_match", "protected_match"):
             if not isinstance(resource.get(key), dict) or not resource[key]:
-                raise ValueError("Resources require identity_match and protected_match JSON assertions")
+                raise InputError("Resources require identity_match and protected_match JSON assertions")
         if set(resource["identity_match"]) & set(resource["protected_match"]):
-            raise ValueError("Protected assertions must be separate from resource identity assertions")
+            raise InputError("Protected assertions must be separate from resource identity assertions")
 
 
 def matches(response, expected):

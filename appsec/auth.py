@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
+from .errors import InputError
 from .http import origin
 
 
@@ -18,7 +19,8 @@ def resolve_env(value):
         match = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", value)
         if match:
             if match[1] not in os.environ:
-                raise ValueError("Required authentication environment variable is not set")
+                # The name of the variable is no secret, unlike its value.
+                raise InputError(f"The configuration uses environment variable {match[1]}, which is not set")
             return os.environ[match[1]]
     return value
 
@@ -42,14 +44,50 @@ def register_auth_secrets(redactor, config):
     redactor.register(config.get("bearer_token"))
 
 
-def validate_auth(scope, target, config):
+def check_secret_shape(config, where="auth"):
+    """Raise InputError when the parts of authentication settings that hold secrets are not objects.
+
+    A scan reads these parts before it starts, to keep their values out of what it stores,
+    so a mistake there is reported instead of stopping the CLI with a traceback. where names
+    the settings in the message, such as auth or an IDOR account.
+    """
+    if not isinstance(config, dict):
+        raise InputError(f"{where} must be a JSON object")
+    for name in ("headers", "cookies", "local_storage"):
+        if not isinstance(config.get(name, {}), dict):
+            raise InputError(f"{where}: {name} must be a JSON object")
+    login = config.get("login")
+    if login and not isinstance(login, dict):
+        raise InputError(f"{where}: login must be a JSON object")
+    if login and not isinstance(login.get("fields", {}), dict):
+        raise InputError(f"{where}: login fields must be a JSON object")
+
+
+def check_auth_shape(config, where="auth"):
+    """Raise InputError when authentication settings that a scan uses are not objects with a url.
+
+    Besides the parts that check_secret_shape checks, the login, verification and CSRF
+    sections that the scan requests need a url.
+    """
+    check_secret_shape(config, where)
+    login = config.get("login")
+    sections = [("login", login), ("verify", config.get("verify"))]
+    if login:
+        sections.append(("login csrf", login.get("csrf")))
+    for name, section in sections:
+        if section and (not isinstance(section, dict) or not isinstance(section.get("url"), str)):
+            raise InputError(f"{where}: {name} must be a JSON object with a url")
+
+
+def validate_auth(scope, target, config, where="auth"):
+    check_auth_shape(config, where)
     for section in (config.get("login"), config.get("verify"), (config.get("login") or {}).get("csrf")):
         if section:
             url = scope.require(section["url"])
             if origin(url) != origin(target):
-                raise ValueError("Authentication URLs must share the target origin")
+                raise InputError("Authentication URLs must share the target origin")
     if config.get("login") and not config.get("verify"):
-        raise ValueError("Automated login requires an explicit verification endpoint")
+        raise InputError("Automated login requires an explicit verification endpoint")
 
 
 def authenticate(client, target, config):

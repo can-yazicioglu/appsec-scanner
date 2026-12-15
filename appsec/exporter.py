@@ -16,6 +16,7 @@ from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
+from .errors import InputError
 from .models import CONFIDENCES, SEVERITIES
 
 SCHEMA_VERSION = 1
@@ -31,11 +32,11 @@ class ExportRepository(Protocol):
     def list_findings(self, scan_id: str) -> list[dict[str, Any]]: ...
 
 
-class ScanNotFoundError(ValueError):
+class ScanNotFoundError(InputError):
     """The requested scan does not exist; never exported as an empty scan."""
 
 
-class InvalidFilterError(ValueError):
+class InvalidFilterError(InputError):
     """A filter value is not a contract enum or OWASP category."""
 
 

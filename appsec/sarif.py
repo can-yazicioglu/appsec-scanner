@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import quote
 
 from . import __version__
+from .errors import InputError
 from .exporter import ExportRepository, export_scan
 from .models import SEVERITIES
 
@@ -94,7 +95,7 @@ PORT = re.compile(r"(?::[0-9]*)?")
 STRAY_PERCENT = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
 
-class InvalidPathPrefixError(ValueError):
+class InvalidPathPrefixError(InputError):
     """A path prefix is absolute, holds '..' or is not text."""
 
     def __init__(self):

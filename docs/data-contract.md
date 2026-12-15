@@ -163,3 +163,20 @@ Left out: export and finding times, evidence, reproduction steps, snippets,
 `webResponse`, fingerprints (the GitHub upload action computes them from the source
 files for results with a line, so binary results get none) and `automationDetails`.
 Later versions may add properties. Existing ones keep their meaning.
+
+## Input errors (unreleased)
+
+`from appsec.errors import InputError`
+
+`InputError` is a `ValueError` for input that cannot be used as given, such as a scan
+setting out of range, a file that holds no JSON object or a database schema newer than
+this version. Its message names options, fields, environment variables and paths but
+never quotes a configured value, such as a URL or header from a configuration file,
+and the CLI prints it after `appsec: `. `ScopeError`, `ScanNotFoundError`,
+`InvalidFilterError` and `InvalidPathPrefixError` subclass it and stay `ValueError`s.
+`ScanConfig.validate()` raises it, also for an environment variable named in `auth` or
+an IDOR account that is not set. `load_json(path)` raises it for a file that is not
+UTF-8 JSON, nests too deeply or holds no object, while `OSError` from reading the file
+passes through. The CLI also prints the system's reason for an `OSError` or
+`sqlite3.Error` with the file it names. Messages of other exceptions can quote input,
+so the CLI shows only their type.

@@ -4,6 +4,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
 
+from .errors import InputError
 from .redaction import SECRET_KEY
 
 
@@ -15,14 +16,22 @@ class Endpoint:
     input_location: str = "query"
 
     def __post_init__(self):
+        if not isinstance(self.url, str):
+            raise InputError("An endpoint needs a url")
+        if not isinstance(self.method, str):
+            raise InputError("Endpoints support GET query or POST form/JSON")
         self.method = self.method.upper()
         if self.method not in ("GET", "POST") or self.input_location not in ("query", "form", "json"):
-            raise ValueError("Endpoints support GET query or POST form/JSON")
+            raise InputError("Endpoints support GET query or POST form/JSON")
         if (self.method == "GET") != (self.input_location == "query"):
-            raise ValueError("GET requires query; POST requires form or json")
+            raise InputError("GET requires query, and POST requires form or json")
         p = urlsplit(self.url)
         if self.method == "GET":
-            self.inputs = {**dict(parse_qsl(p.query, keep_blank_values=True)), **self.inputs}
+            try:
+                self.inputs = {**dict(parse_qsl(p.query, keep_blank_values=True)), **self.inputs}
+            except TypeError:
+                # POST inputs are kept as given until they are probed, as before.
+                raise InputError("Endpoint inputs must be a JSON object") from None
             self.url = urlunsplit((p.scheme, p.netloc, p.path or "/", "", ""))
         else:
             self.url = urlunsplit((p.scheme, p.netloc, p.path or "/", p.query, ""))

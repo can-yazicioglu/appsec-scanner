@@ -5,6 +5,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
+from .errors import InputError
 from .models import CONFIDENCES, SEVERITIES, STATUSES, fingerprint, normalize_finding, utcnow
 from .redaction import Redactor
 
@@ -45,10 +46,10 @@ class Repository:
             self.db.execute("PRAGMA query_only=ON")
             if version != 1:
                 self.close()
-                raise ValueError("Read-only access requires the current schema")
+                raise InputError("Read-only access requires the current schema")
         if version > 1:
             self.close()
-            raise ValueError("Database schema is newer than this application")
+            raise InputError("Database schema is newer than this application")
         if version == 0 and not read_only:
             self.db.executescript("BEGIN;" + SCHEMA + "COMMIT;")
 

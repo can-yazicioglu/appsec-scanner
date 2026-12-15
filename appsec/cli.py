@@ -1,10 +1,13 @@
 import argparse
 import json
+import sqlite3
 import sys
+from dataclasses import fields
 from pathlib import Path
 
 from .binary import run_binary_scan
 from .config import ScanConfig, load_json
+from .errors import InputError, unknown_field
 from .exporter import dumps_export, export_scan
 from .repository import Repository
 from .sarif import InvalidPathPrefixError, export_sarif, path_prefix_parts
@@ -76,6 +79,48 @@ def format_problem(args):
     if args.command != "export" and not args.output and args.export_format != "json":
         return f"--format {args.export_format} needs --output, because {args.command} prints only a summary."
     return None
+
+
+def scan_config(args):
+    """Return the checked settings of a scan command, from --config and the other options.
+
+    Options override the fields of the --config file, and --auth replaces its auth field.
+    Raises InputError for a mistake in them, before any database is opened.
+    """
+    values = load_json(args.config) if args.config else {}
+    known = {item.name for item in fields(ScanConfig)}
+    for name in values:
+        if name not in known:
+            raise unknown_field("configuration", name, known)
+    for key in known:
+        val = getattr(args, key, None)
+        if val is not None and key != "auth":
+            values[key] = val
+    if args.allow_host:
+        values["allowed_hosts"] = args.allow_host
+    if args.auth:
+        values["auth"] = load_json(args.auth)
+    if args.endpoint:
+        try:
+            values["endpoints"] = [*values.get("endpoints", []), *({"url": u} for u in args.endpoint)]
+        except TypeError:
+            # Endpoints that are not a list, such as a number, that --endpoint cannot add to.
+            raise InputError("endpoints must be a list of objects that each have a url") from None
+    if values.get("target") is None:
+        raise InputError("A scan needs a target URL, given after scan or as target in --config")
+    if values.get("allowed_hosts") is None:
+        raise InputError(
+            "A scan needs an approved host, given with --allow-host or as allowed_hosts in --config"
+        )
+    config = ScanConfig(**values)
+    config.validate()
+    return config
+
+
+def os_error_text(exc):
+    """Describe an OSError by the file it names and the system's reason for it."""
+    reason = exc.strerror or type(exc).__name__
+    return reason if exc.filename is None else f"{exc.filename}: {reason}"
 
 
 def parser():
@@ -161,6 +206,8 @@ def main(argv=None):
 
             create_app(args.db).run(host=args.host, port=args.port, debug=False)
             return 0
+        # Checked before the database is opened, so that a mistake creates no database.
+        config = scan_config(args) if args.command == "scan" else None
         with Repository(args.db) as repository:
             if args.command == "source-scan":
                 scan_id = run_source_scan(
@@ -176,18 +223,7 @@ def main(argv=None):
                 scan_id = run_binary_scan(args.path, repository, max_files=args.max_files)
                 return report(repository, scan_id, args.output, args.export_format, args.path_prefix)
             if args.command == "scan":
-                values = load_json(args.config) if args.config else {}
-                for key in ScanConfig.__dataclass_fields__:
-                    val = getattr(args, key, None)
-                    if val is not None and key != "auth":
-                        values[key] = val
-                if args.allow_host:
-                    values["allowed_hosts"] = args.allow_host
-                if args.auth:
-                    values["auth"] = load_json(args.auth)
-                if args.endpoint:
-                    values["endpoints"] = [*values.get("endpoints", []), *({"url": u} for u in args.endpoint)]
-                scan_id = run_scan(ScanConfig(**values), repository)
+                scan_id = run_scan(config, repository)
                 return report(repository, scan_id, args.output, args.export_format, args.path_prefix)
             if args.command == "export":
                 write_text(
@@ -196,7 +232,18 @@ def main(argv=None):
             elif args.command == "scans":
                 write_json(repository.list_scans())
         return 0
-    except (ValueError, TypeError, OSError, KeyError) as exc:
+    except InputError as exc:
+        # Fixed text that names options, fields and paths, but no configured value.
+        print(f"appsec: {exc}", file=sys.stderr)
+        return 1
+    except sqlite3.Error as exc:
+        # SQLite's own reasons, such as "file is not a database", quote no stored data.
+        print(f"appsec: database {args.db}: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"appsec: {os_error_text(exc)}", file=sys.stderr)
+        return 1
+    except (ValueError, TypeError, KeyError) as exc:
         # Config can contain secrets; don't print its values or parser diagnostics.
         print(
             f"appsec: configuration/storage error ({type(exc).__name__}); check paths, required fields and scope.",

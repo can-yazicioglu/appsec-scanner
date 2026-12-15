@@ -13,6 +13,7 @@ from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .errors import InputError, within
 from .models import display_path, finding, location
 from .walk import DESCRIPTORS, FILE, FILE_FLAGS, walk
 
@@ -630,12 +631,12 @@ def run_binary_scan(path, repository, *, max_files=10_000):
     """
     if not (DESCRIPTORS and hasattr(os, "pread")):
         # Without them, as on Windows, files could neither be read nor opened safely.
-        raise ValueError("Binary scans need os.pread and folder descriptors, which this system lacks")
+        raise InputError("Binary scans need os.pread and folder descriptors, which this system lacks")
     supplied = Path(path).expanduser()
     if supplied.is_symlink() or not supplied.exists() or not (supplied.is_file() or supplied.is_dir()):
-        raise ValueError("Binary path must be an explicit existing regular file or directory, not a symlink")
-    if not 1 <= max_files <= 100_000:
-        raise ValueError("Invalid binary scan bounds")
+        raise InputError("Binary path must be an explicit existing regular file or directory, not a symlink")
+    if not within(max_files, 1, 100_000):
+        raise InputError("max_files must be between 1 and 100000")
     root = supplied.resolve()
     errors, limitations, examined, analyzed = [], [], 0, 0
     if root.is_dir():
@@ -647,7 +648,7 @@ def run_binary_scan(path, repository, *, max_files=10_000):
         finally:
             os.close(fd)
         if magic != ELF_MAGIC:
-            raise ValueError("Binary files must be ELF executables or shared libraries")
+            raise InputError("Binary files must be ELF executables or shared libraries")
         files = [(root.name, None, root)]
     scan_id = repository.start_scan(display_path(str(supplied)), "SAST")
     try:

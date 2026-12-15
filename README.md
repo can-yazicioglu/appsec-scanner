@@ -88,6 +88,13 @@ Exit codes: 0 completed, 1 invalid configuration/storage operation, 2 partial or
 failed scan. A completed scan describes only the selected bounded checks; it
 does not certify an application secure. Inspect errors and limitations.
 
+A command that exits 1 says what is wrong, as in `appsec: max_pages must be between
+1 and 200` or `appsec: auth: headers must be a JSON object`. The message names the
+option, field, environment variable or file at fault and never quotes a configured
+value, so credentials in a configuration file stay out of terminals and CI logs.
+Files and databases that cannot be read are named with the system's reason. `scan`
+checks its settings before it opens the database. Any other error shows only its type.
+
 Defaults: 20 pages, depth 3, 40 endpoints, 8 parameters per endpoint, 400 total
 requests, 180-second scan budget, 5-second per-request timeout, 1 MB response
 limit (the Juice Shop example allows 8 MB for SPA assets), 5 redirects, 500 ms SPA settle time. Budgets include verification and

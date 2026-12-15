@@ -11,6 +11,7 @@ import unicodedata
 from contextlib import closing
 from pathlib import Path
 
+from .errors import InputError, within
 from .models import display_path, finding, location
 from .walk import FILE, Entry, read_at_most, walk
 
@@ -1190,23 +1191,24 @@ def run_source_scan(
     """
     supplied = Path(source).expanduser()
     if supplied.is_symlink() or not supplied.exists() or not (supplied.is_file() or supplied.is_dir()):
-        raise ValueError("Source must be an explicit existing regular file or directory, not a symlink")
+        raise InputError("Source must be an explicit existing regular file or directory, not a symlink")
     root = supplied.resolve()
     if isinstance(languages, str):
         languages = (languages,)
     selected = DEFAULT_LANGUAGES if languages is None else tuple(languages)
     if not selected or not set(selected) <= set(SOURCE_LANGUAGES):
-        raise ValueError("Source languages must be python, javascript, c or cpp")
+        raise InputError("Source languages must be python, javascript, c or cpp")
     if root.is_file() and source_language(root) is None:
-        raise ValueError("Source files must be Python, JavaScript, C or C++")
+        raise InputError("Source files must be Python, JavaScript, C or C++")
     if root.is_file() and languages is not None and source_language(root) not in selected:
-        raise ValueError("Source file language is not selected")
-    if (
-        not 1 <= max_files <= 10_000
-        or not 1 <= max_file_bytes <= 10_000_000
-        or not 1 <= max_total_bytes <= 100_000_000
+        raise InputError("Source file language is not selected")
+    for name, value, highest in (
+        ("max_files", max_files, 10_000),
+        ("max_file_bytes", max_file_bytes, 10_000_000),
+        ("max_total_bytes", max_total_bytes, 100_000_000),
     ):
-        raise ValueError("Invalid source scan bounds")
+        if not within(value, 1, highest):
+            raise InputError(f"{name} must be between 1 and {highest}")
     base = root if root.is_dir() else root.parent
     scan_id = repository.start_scan(display_path(str(supplied)), "SAST")
     errors, limitations, scanned, total = [], [], 0, 0
