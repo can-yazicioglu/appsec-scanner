@@ -550,6 +550,73 @@ Not verified here: an upload to GitHub code scanning. How GitHub shows binary re
 without a line, and whether it imports a log whose invocation did not succeed, which
 its upload action sends for failed runs, were not seen.
 
+## Unreleased CLI error messages, 2026-12-15
+
+Local Python 3.13.18, 3.12.3 and 3.11.18. `pytest -q` → **389 passed**, 3 skipped on
+each (304 passed and 3 skipped before), 85 of the tests new in `tests/test_cli.py`.
+`ruff check appsec tests examples` → clean. `git diff --check` → clean.
+
+On main's code, with a stand-in `appsec/errors.py` that only defines `InputError`, 74
+of the 85 new tests fail. 52 get the generic `configuration/storage error (<type>)`
+line, 15 end in a traceback (13 `AttributeError`, one `sqlite3.DatabaseError` and one
+`RecursionError`), one finds that the error classes do not subclass `InputError`, one
+that main accepts a string of hosts, and in five main ran the scan from an `--auth`
+file that held `null`, `[]`, `false`, `0` or `""`. Of the 11 that pass, ten check that
+settings which main scanned still start a scan, and one that other errors still show
+only their type. Each of 51 variants that undo one part of the change made a test
+fail, among them variants that refuse the settings from the review below again.
+
+End to end, 26 commands ran through main and the new CLI. Main printed the generic
+line for 17, ended four in a traceback (an `auth` setting of the wrong type, a file
+that is not a database, a folder given as the database and a configuration nested
+200,000 levels deep) and scanned with the `--auth` files that held `null` and `false`,
+which exited 2. The new CLI exits 1 for these 23 with one line that says what is
+wrong, and no output holds the fixture secret. The other three, an unused IDOR account
+without URLs, a POST endpoint whose inputs are a list and empty `endpoints` with
+`--endpoint`, scan a closed loopback port as main does and store the same status,
+errors and limitations. Main created the database for every `scan` mistake, and the
+new CLI for none. Mistakes in `source-scan`, `binary-scan` and `export` still create
+it first, as on main. The examples in the README and the changelog ran as quoted.
+
+Old and new code ran `appsec scan` on 20,000 random configurations, with `--endpoint`
+and `--auth` files mixed in, each stopped at its first request. Main refused 15,216 of
+them, 1,914 with an `AttributeError` traceback and the rest with the generic line, and
+left a database each time. The new code refused the same ones with one of 49 messages,
+none of them the generic line, and left no database. Of the 4,784 that main scanned,
+the new code scanned all but the 25 whose `--auth` file held no object. The random
+configurations held no string of one-letter hosts. Main read a string in
+`allowed_hosts` one letter at a time, so `"localhost"` approved the hosts `a`, `c`,
+`h`, `l`, `o`, `s` and `t` and not `localhost`. Such a string is now refused, which a
+test checks without a request.
+
+An independent review found these six problems, all fixed before the commit:
+
+* Three kinds of settings that main scanned were refused: IDOR accounts that the IDOR
+  check does not use, which were checked for the login and verification URLs that only
+  the check needs, POST endpoints whose inputs are not an object, which main keeps as
+  given until they are probed, and empty `endpoints` such as `{}` together with
+  `--endpoint`. They are scanned again, and tests check that each starts a scan.
+* An `--auth` file holding `false`, `0` or `""` was ignored by main like one holding
+  `null`, and is refused as well, but the changelog named only `null` and `[]`. It now
+  covers every file that holds no object.
+* A missing environment variable was reported after the database was opened, so an
+  empty database was left. Variables named in `auth` and IDOR accounts are now checked
+  with the other settings. Those of IDOR resources are read when the IDOR check runs,
+  as before, and a missing one still fails the scan.
+* An unknown field was quoted whenever it had the shape of a name, which hostnames and
+  most API tokens have, and so were IDOR account names. A field is now quoted only
+  when it is a near misspelling of a known one, and accounts are counted instead of
+  named. Near means a similarity of 0.85, because `allow-host` would otherwise suggest
+  `allow_post`.
+* The expected JSON error positions came from the same parser call that the code
+  makes. The tests now state them.
+* A configuration nested 200,000 levels deep still ended in a `RecursionError`
+  traceback. It is now an error that names the file.
+
+Not verified here: Windows and macOS, where the system's reasons for file errors read
+differently. No web target was scanned beyond a closed loopback port, since every
+refused command stops before its first request.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
