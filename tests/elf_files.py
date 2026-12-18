@@ -13,8 +13,11 @@ DYNAMIC_TAGS = {
     "PLTRELSZ": 2,
     "STRTAB": 5,
     "STRSZ": 10,
+    "RPATH": 15,
+    "TEXTREL": 22,
     "JMPREL": 23,
     "BIND_NOW": 24,
+    "RUNPATH": 29,
     "FLAGS": 30,
     "FLAGS_1": 0x6FFFFFFB,
 }
@@ -72,15 +75,18 @@ def build_elf(
     section_headers=True,
     empty_dynamic=False,
     rodata=None,
+    strsz=None,
 ):
     """Return the bytes of an ELF file as a bytearray.
 
     segments: (type, flags) or (type, flags, memsz) pairs besides the whole-file LOAD.
-    dynamic: (tag, value) pairs, or None for no dynamic segment. DT_NEEDED, DT_STRTAB
-    and DT_STRSZ are added. symbols: (name, "UND" or "DEF", binding, type) tuples
-    with binding GLOBAL and type FUNC by default, or None for no .dynsym. text_nobits
-    and empty_dynamic shape the file like the output of objcopy --only-keep-debug.
-    rodata gives the bytes of a .rodata section.
+    dynamic: (tag, value) pairs, or None for no dynamic segment. A str or bytes value,
+    as for RPATH and RUNPATH, goes into the string table and its offset becomes the
+    value. DT_NEEDED, DT_STRTAB and DT_STRSZ are added, and strsz replaces the true
+    size of the string table in DT_STRSZ. symbols: (name, "UND" or "DEF", binding,
+    type) tuples with binding GLOBAL and type FUNC by default, or None for no .dynsym.
+    text_nobits and empty_dynamic shape the file like the output of objcopy
+    --only-keep-debug. rodata gives the bytes of a .rodata section.
     """
     order = ">" if big else "<"
     if machine is None:
@@ -98,10 +104,11 @@ def build_elf(
     interp_at = _align(data)
     data += b"/lib/ld-fixture.so.1\0"
     strings, offsets = bytearray(b"\0"), {}
-    for name in [*needed, *(symbol[0] for symbol in symbols or ())]:
+    texts = [value for _, value in dynamic or () if isinstance(value, (str, bytes))]
+    for name in [*needed, *(symbol[0] for symbol in symbols or ()), *texts]:
         if name not in offsets:
             offsets[name] = len(strings)
-            strings += name.encode() + b"\0"
+            strings += (name if isinstance(name, bytes) else name.encode()) + b"\0"
     dynstr_at = _align(data)
     data += strings
     dynsym_at = _align(data)
@@ -117,8 +124,10 @@ def build_elf(
     dynsym_end = len(data)
     dynamic_at = _align(data)
     if dynamic is not None:
-        entries = [("NEEDED", offsets[name]) for name in needed] + list(dynamic)
-        entries += [("STRTAB", base + dynstr_at), ("STRSZ", len(strings)), (0, 0)]
+        entries = [("NEEDED", offsets[name]) for name in needed]
+        for tag, value in dynamic:
+            entries.append((tag, offsets[value] if isinstance(value, (str, bytes)) else value))
+        entries += [("STRTAB", base + dynstr_at), ("STRSZ", len(strings) if strsz is None else strsz), (0, 0)]
         for tag, value in entries:
             data += struct.pack(order + ("QQ" if bits == 64 else "II"), DYNAMIC_TAGS.get(tag, tag), value)
     dynamic_end = len(data)

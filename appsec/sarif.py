@@ -37,7 +37,9 @@ LEVELS = {"critical": "error", "high": "error", "medium": "warning", "low": "not
 SECURITY_SEVERITIES = {"critical": "9.5", "high": "8.0", "medium": "5.5", "low": "2.0"}
 
 # Weaknesses each rule looks for, written as GitHub and CodeQL tag them. Binary
-# hardening rules report a missing protection, not a weakness, so they have none.
+# hardening rules report a missing protection, not a weakness, so they have none. A
+# library search path relative to the working directory is CWE-427: a fixed search
+# path with an element that others can control.
 CWES = {
     "sast.sql-construction": (89,),
     "sast.eval": (95,),
@@ -50,6 +52,7 @@ CWES = {
     "dast.xss.reflected": (79,),
     "dast.sqli": (89,),
     "dast.idor.read": (639,),
+    "binary.relative-library-path": (427,),
 }
 
 # The title and description of a web finding depend on whether the check confirmed it,

@@ -22,7 +22,7 @@ from appsec.sarif import (
     rule_name,
     sarif_log,
 )
-from tests.elf_files import build_elf
+from tests.elf_files import HARDENED_DYNAMIC, build_elf
 from tests.test_binary import GAPS
 
 SUSPECTED = " Suspected, manual review required."
@@ -253,6 +253,33 @@ def test_binary_findings_point_at_the_whole_file(tmp_path):
     assert main(["--db", str(tmp_path / "store.db"), *arguments, "--output", str(output)]) == 0
     [result] = only_run(json.loads(output.read_text(encoding="utf-8")))["results"]
     assert result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "out/bin/app"
+
+
+@pytest.mark.skipif(not (binary.DESCRIPTORS and hasattr(os, "pread")), reason="binary scans need os.pread")
+def test_library_search_path_findings_carry_their_weakness(tmp_path):
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    program = programs / "app"
+    program.write_bytes(bytes(build_elf(dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib"),))))
+    with Repository(":memory:") as repository:
+        run = only_run(export_sarif(repository, binary.run_binary_scan(programs, repository)))
+    [rule] = run["tool"]["driver"]["rules"]
+    assert (rule["id"], rule["name"]) == ("binary.relative-library-path", "RelativeLibraryPath")
+    assert rule["properties"] == {
+        "tags": ["security", "OWASP-A05:2021", "external/cwe/cwe-427"],
+        "security-severity": "5.5",
+    }
+    assert rule["defaultConfiguration"] == {"level": "warning"}
+    [result] = run["results"]
+    assert result["level"] == "warning" and result["properties"]["severity"] == "medium"
+    assert result["message"]["text"] == "Library search path relative to the working directory." + SUSPECTED
+    program.chmod(0o4755)
+    if not program.stat().st_mode & 0o4000:
+        pytest.skip("this file system does not keep the set-user-ID bit")
+    with Repository(":memory:") as repository:
+        run = only_run(export_sarif(repository, binary.run_binary_scan(programs, repository)))
+    [rule] = run["tool"]["driver"]["rules"]
+    assert rule["properties"]["security-severity"] == "8.0" and run["results"][0]["level"] == "error"
 
 
 def test_web_findings_point_at_their_url_and_request():
@@ -506,7 +533,8 @@ def test_rule_names_and_weaknesses_suit_sarif_readers():
         assert re.fullmatch(r"[A-Z][A-Za-z0-9]*", name) and name != rule_id
     assert set(CWES) <= set(rule_ids)
     assert {"sast." + rule for rule in sast.RULES} <= set(CWES)
-    assert not any(rule_id.startswith("binary.") for rule_id in CWES)
+    assert [rule_id for rule_id in CWES if rule_id.startswith("binary.")] == ["binary.relative-library-path"]
+    assert CWES["binary.relative-library-path"] == (427,)
     assert rule_name("Eval") == "Eval" and rule_name("other.x-y") == "OtherXY"
 
 

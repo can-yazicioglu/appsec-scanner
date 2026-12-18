@@ -177,7 +177,8 @@ def parser():
     add_format_options(source)
     binary = commands.add_parser(
         "binary-scan",
-        help="Check local ELF executables and shared libraries for missing hardening without running them",
+        help="Check local ELF executables and shared libraries for missing hardening and library search "
+        "paths relative to the working directory without running them",
     )
     binary.add_argument("path")
     binary.add_argument(

@@ -2,11 +2,13 @@
 
 Files are parsed with bounded reads of their ELF header, program headers, dynamic
 section, section headers and dynamic symbol table. Nothing is loaded, linked or
-executed. Evidence records header facts and the C library function names that a
-rule looked for, never other file content.
+executed. Evidence records header facts, the C library function names that a rule
+looked for and the library search path entries that a rule reports, never other file
+content.
 """
 
 import os
+import re
 import stat
 import struct
 from contextlib import closing
@@ -29,6 +31,8 @@ MAX_COMMENT_BYTES = 65_536
 # table from making every lookup search and copy megabytes.
 MAX_NAME_BYTES = 256
 MAX_LISTED_NAMES = 12
+# A library search path is read up to this length. Entries after it are not checked.
+MAX_SEARCH_PATH_BYTES = 65_536
 
 ET_EXEC, ET_DYN = 2, 3
 PT_LOAD, PT_DYNAMIC, PT_INTERP = 1, 2, 3
@@ -40,8 +44,19 @@ SHN_UNDEF, SHN_XINDEX = 0, 0xFFFF
 STB_GLOBAL, STB_WEAK = 1, 2
 STT_NOTYPE, STT_FUNC, STT_GNU_IFUNC = 0, 2, 10
 DT_NULL, DT_NEEDED, DT_PLTRELSZ, DT_STRTAB, DT_STRSZ = 0, 1, 2, 5, 10
+DT_RPATH, DT_TEXTREL, DT_RUNPATH = 15, 22, 29
 DT_JMPREL, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1 = 23, 24, 30, 0x6FFFFFFB
-DF_BIND_NOW, DF_1_NOW, DF_1_PIE = 0x8, 0x1, 0x08000000
+DF_TEXTREL, DF_BIND_NOW, DF_1_NOW, DF_1_PIE = 0x4, 0x8, 0x1, 0x08000000
+# The GNU loader expands $ORIGIN, or ${ORIGIN}, only when no letter, digit or underscore
+# follows the name. Other entries that do not start with / are relative.
+GNU_ORIGIN = re.compile(rb"\$(?:ORIGIN(?![A-Za-z0-9_])|\{ORIGIN\})")
+# musl replaces $ORIGIN and ${ORIGIN} whatever follows, and ignores a whole search path
+# that holds any other $.
+MUSL_ORIGIN = re.compile(rb"\$(?:ORIGIN|\{ORIGIN\})")
+MUSL_OTHER_NAME = re.compile(rb"\$(?!ORIGIN|\{ORIGIN\})")
+# musl writes a folder, a slash, the library name and a NUL into a 512-byte buffer and
+# skips folders that leave no room, so it never searches folders of 510 bytes or more.
+MUSL_FOLDER_LIMIT = 510
 # glibc defaults to a non-executable stack on PowerPC64, AArch64, RISC-V and LoongArch,
 # and Linux does not make memory executable for their programs either.
 NONEXEC_STACK_MACHINES = frozenset((21, 183, 243, 258))
@@ -163,6 +178,43 @@ RULES = {
         "against the size of buffers known at compile time.",
         "readelf --dyn-syms -W lists functions such as memcpy or strcpy but no __*_chk names",
     ),
+    "text-relocations": (
+        "Text relocations make code writable at startup",
+        "low",
+        "The dynamic section has a TEXTREL entry or the DF_TEXTREL flag, so the loader has to write "
+        "addresses into the code of the file while it loads it. The GNU loader makes the read-only "
+        "segments of the file writable for that, so its code is writable and executable at the same "
+        "time during startup. Security policies that forbid memory that is writable and executable at "
+        "once, such as SELinux policies that deny the execmem permission, can stop such files from "
+        "loading.",
+        "Compile every object, assembly sources included, as position independent code, with -fPIC for "
+        "libraries and -fPIE for programs, and link with -Wl,-z,text so that the linker refuses text "
+        "relocations.",
+        "readelf -dW shows a TEXTREL entry, or TEXTREL among the FLAGS",
+    ),
+    "relative-library-path": (
+        "Library search path relative to the working directory",
+        "medium",
+        "The RUNPATH of the file, or its RPATH when it has no RUNPATH, holds an entry that starts with "
+        "neither / nor the $ORIGIN variable, also written ${ORIGIN}, or an empty entry, which the GNU C "
+        "library reads as the working directory. The loader looks for the libraries that the file needs "
+        "in such folders relative to the working directory of the process, before the system library "
+        "folders. Anyone who can write to the folder that a program is run from, such as a downloaded "
+        "or shared folder, can put a library there that then runs with the rights of the user, or with "
+        "the raised rights of a set-user-ID or set-group-ID program.",
+        "Link with absolute folders, or with folders relative to the file written with $ORIGIN, for "
+        "example -Wl,-rpath,'$ORIGIN/../lib', and remove empty entries, such as the one that an unset "
+        "variable leaves in -Wl,-rpath,$LIBDIR:/usr/lib. patchelf --set-rpath or --remove-rpath "
+        "changes a built file.",
+        "readelf -dW shows a RUNPATH, or an RPATH without a RUNPATH, with an entry that is empty or "
+        "starts with neither / nor $ORIGIN",
+    ),
+}
+# Missing hardening is not a vulnerability on its own, unlike the weaknesses listed here.
+HARDENING_NOTE = "Missing hardening makes other bugs easier to exploit but is not a vulnerability on its own."
+WEAKNESS_NOTES = {
+    "relative-library-path": "Whether it can be exploited depends on the folders that the file is run from "
+    "and on who can write to them.",
 }
 
 
@@ -198,6 +250,16 @@ class ElfFacts:
     imported_functions: int = 0
     fortifiable: set = field(default_factory=set)
     checked_calls: int = 0
+    textrel_entry: bool = False
+    df_textrel: bool = False
+    # ("RUNPATH" or "RPATH", the path, whether it was cut) for the path the loader reads, or None.
+    search_path: tuple | None = None
+    # Whether a needed name, read where the loader reads it, is musl's C library: libc.so as
+    # musl-gcc links it, or libc.musl-* as on Alpine. Only set for files with a search path.
+    musl: bool = False
+    # Whether the kernel runs the file with raised rights: set-user-ID with an execute bit,
+    # or set-group-ID with group execute permission.
+    set_id: bool = False
 
     @property
     def executable(self):
@@ -356,6 +418,31 @@ def _needed(fd, size, loads, strtab, strsz, offsets):
     return None
 
 
+def _loader_string(fd, size, loads, zero_ends, address, limit):
+    """Return (string, cut) for the string at a virtual address, or None outside the loadable segments.
+
+    The loaders read the names and search paths of the dynamic section like this, without
+    checking DT_STRSZ. A string that reaches the end of its segment's file bytes ends there
+    when that end is in zero_ends. Otherwise, and after limit bytes, it is cut there and cut
+    is True.
+    """
+    for offset, vaddr, filesz in loads:
+        if vaddr <= address < vaddr + filesz:
+            length = min(limit + 1, vaddr + filesz - address)
+            data = _read(fd, size, offset + address - vaddr, length, "dynamic string")
+            end = data.find(b"\0")
+            if end >= 0:
+                return data[:end], False
+            if length <= limit and vaddr + filesz in zero_ends:
+                return data, False
+            return data[:limit], True
+    return None
+
+
+def _musl_name(name):
+    return name == b"libc.so" or name.startswith(b"libc.musl-")
+
+
 def _holds(fd, size, offset, length, needles):
     """Return whether the first 64 MiB of a file range hold every needle, reading 1 MiB at a time."""
     end, step, tail = min(offset + min(length, MAX_TABLE_BYTES), size), 1_048_576, b""
@@ -443,11 +530,14 @@ def read_elf(fd, size):
         if sections.code and not sections.code_in_file:
             facts.debug_only = True
             return facts
-    dynamic, loads = None, []
+    dynamic, loads, zero_ends = None, [], set()
     # When a header repeats, the kernel and the GNU loader use the last one.
     for index, (p_type, flags, offset, vaddr, filesz, memsz) in enumerate(segments):
         if p_type == PT_LOAD:
             loads.append((offset, vaddr, filesz))
+            # The kernel, glibc and musl all fill the rest of a writable segment with zeros.
+            if flags & PF_W and memsz > filesz:
+                zero_ends.add(vaddr + filesz)
             if flags & PF_W and flags & PF_X:
                 facts.rwx_segments.append(index)
         elif p_type == PT_INTERP:
@@ -470,10 +560,28 @@ def read_elf(fd, size):
         facts.bind_now = DT_BIND_NOW in tags or bool(flags & DF_BIND_NOW) or bool(flags_1 & DF_1_NOW)
         facts.pie_flag = bool(flags_1 & DF_1_PIE)
         facts.plt_relocations = DT_JMPREL in tags and tags.get(DT_PLTRELSZ, 0) > 0
+        facts.textrel_entry, facts.df_textrel = DT_TEXTREL in tags, bool(flags & DF_TEXTREL)
         try:
             facts.needed = _needed(fd, size, loads, tags.get(DT_STRTAB), tags.get(DT_STRSZ), needed)
         except ElfError:
             facts.needed = None
+        # The GNU loader and musl ignore the RPATH of a file that has a RUNPATH.
+        path_tag = DT_RUNPATH if DT_RUNPATH in tags else DT_RPATH if DT_RPATH in tags else None
+        if path_tag is not None and DT_STRTAB in tags:
+
+            def loader_string(value, limit):
+                # Their address arithmetic wraps around at the width of the ELF class.
+                address = (tags[DT_STRTAB] + value) & ((1 << bits) - 1)
+                try:
+                    return _loader_string(fd, size, loads, zero_ends, address, limit)
+                except ElfError:
+                    return None
+
+            path = loader_string(tags[path_tag], MAX_SEARCH_PATH_BYTES)
+            if path is not None:
+                facts.search_path = ("RUNPATH" if path_tag == DT_RUNPATH else "RPATH", *path)
+                names = (loader_string(value, MAX_NAME_BYTES) for value in needed)
+                facts.musl = any(name is not None and _musl_name(name[0]) for name in names)
     else:
         facts.needed = []
     if facts.sections is not None:
@@ -525,7 +633,13 @@ def inspect_file(path, dir_fd=None):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             return None
-        return read_elf(fd, info.st_size)
+        facts = read_elf(fd, info.st_size)
+        if facts is not None:
+            # Linux ignores the set-group-ID bit without group execute permission.
+            setuid = info.st_mode & stat.S_ISUID and info.st_mode & 0o111
+            setgid = info.st_mode & stat.S_ISGID and info.st_mode & stat.S_IXGRP
+            facts.set_id = bool(setuid or setgid)
+        return facts
     finally:
         os.close(fd)
 
@@ -547,13 +661,68 @@ def hardening_gaps(facts):
         gaps.append(("executable-stack", {"gnu_stack": _flags_text(facts.gnu_stack)}))
     if facts.rwx_segments:
         gaps.append(("writable-executable-segment", {"rwx_load_segments": list(facts.rwx_segments)}))
+    if facts.textrel_entry or facts.df_textrel:
+        details = {"textrel_entry": facts.textrel_entry, "df_textrel": facts.df_textrel}
+        gaps.append(("text-relocations", details))
     if not facts.gnu_relro:
         # A static Go program has no global offset table for RELRO to protect.
         if facts.dynamic or facts.toolchain != "go":
             gaps.append(("no-relro", {"gnu_relro": False, "dynamic_section": facts.dynamic}))
     elif facts.plt_relocations and not facts.bind_now:
         gaps.append(("partial-relro", {"gnu_relro": True, "bind_now": False, "plt_relocations": True}))
+    if facts.search_path is not None:
+        tag, path, cut = facts.search_path
+        entries = working_directory_entries(path, cut, facts.musl)
+        if entries:
+            # The kernel raises the rights of such a program, and its loader runs in secure mode.
+            raised = facts.set_id and facts.executable
+            secure = working_directory_entries(path, cut, facts.musl, secure=True) if raised else None
+            listed = [entry[:MAX_NAME_BYTES] for entry in entries[:MAX_LISTED_NAMES]]
+            details = {
+                "dynamic_tag": tag,
+                "relative_entries": [entry.decode("utf-8", "backslashreplace") for entry in listed],
+                "relative_entry_count": len(entries),
+                "setuid_or_setgid": raised,
+                "secure_mode_entry_count": None if secure is None else len(secure),
+            }
+            gaps.append(("relative-library-path", details))
     return gaps + _symbol_gaps(facts)
+
+
+def working_directory_entries(path, cut, musl=False, secure=False):
+    """Return the entries of a library search path that the loader reads relative to the working directory.
+
+    The GNU loader splits the path at colons, reads an empty entry as the working
+    directory and ignores an empty path. $PLATFORM and $LIB expand to relative names,
+    and it keeps other $ names as written. musl also splits at newlines, skips empty
+    entries and entries too long for its path buffer, and ignores a path that names
+    anything but $ORIGIN. When cut is True, the last entry may go on past the part that
+    was read and is left out, and so is a whole musl path, since its rest could name
+    something else.
+
+    With secure, only the entries that the loader still reads in secure mode, as for a
+    set-user-ID program, are returned. The GNU loader then drops entries that use $ORIGIN
+    anywhere but at their start, and musl ignores the search path of such a program if
+    it uses $ORIGIN at all.
+    """
+    if musl:
+        if cut or MUSL_OTHER_NAME.search(path) or (secure and b"$" in path):
+            return []
+        return [
+            entry
+            for entry in re.split(rb"[:\n]", path)
+            if entry
+            and not entry.startswith((b"/", b"$"))
+            and len(MUSL_ORIGIN.sub(b"", entry)) < MUSL_FOLDER_LIMIT
+        ]
+    entries = path.split(b":") if path else []
+    if cut:
+        entries.pop()
+    relative = [entry for entry in entries if not entry.startswith(b"/") and not GNU_ORIGIN.match(entry)]
+    if secure:
+        # A relative entry never starts with $ORIGIN, so secure mode drops it if it holds one.
+        relative = [entry for entry in relative if not GNU_ORIGIN.search(entry)]
+    return relative
 
 
 def _symbol_gaps(facts):
@@ -591,6 +760,10 @@ def binary_files(root, errors, limitations):
 
 def binary_finding(relative, facts, rule, details):
     title, severity, explanation, remediation, check = RULES[rule]
+    # A set-user-ID or set-group-ID program loads a planted library with raised rights when
+    # its loader still reads a relative entry in secure mode.
+    if rule == "relative-library-path" and details["secure_mode_entry_count"]:
+        severity = "high"
     return finding(
         "binary." + rule,
         title,
@@ -599,9 +772,8 @@ def binary_finding(relative, facts, rule, details):
         confidence="suspected",
         category="A05:2021",
         name="Security Misconfiguration",
-        description=explanation
-        + " Read from the ELF headers without running the file. Missing hardening makes other bugs "
-        "easier to exploit but is not a vulnerability on its own.",
+        description=f"{explanation} Read from the ELF headers without running the file. "
+        + WEAKNESS_NOTES.get(rule, HARDENING_NOTE),
         remediation=remediation,
         reproduction_steps=[
             f"Inspect {relative} without running it: {check}.",
@@ -624,7 +796,7 @@ def binary_finding(relative, facts, rule, details):
 
 
 def run_binary_scan(path, repository, *, max_files=10_000):
-    """Check one ELF file, or the regular files under a directory, for missing hardening.
+    """Check one ELF file, or the regular files under a directory, with the rules in RULES.
 
     Symbolic links are never followed. Files that are not ELF executables or shared
     libraries are skipped.

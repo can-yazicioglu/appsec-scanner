@@ -11,11 +11,20 @@ import tracemalloc
 import pytest
 
 from appsec import binary, cli, walk
-from appsec.binary import FORTIFIABLE, MAX_TABLE_BYTES, hardening_gaps, inspect_file, run_binary_scan
+from appsec.binary import (
+    FORTIFIABLE,
+    MAX_SEARCH_PATH_BYTES,
+    MAX_TABLE_BYTES,
+    hardening_gaps,
+    inspect_file,
+    run_binary_scan,
+    working_directory_entries,
+)
 from appsec.dashboard import create_app
 from appsec.models import finding, location, normalize_finding
 from appsec.repository import Repository
 from tests.elf_files import (
+    HARDENED_DYNAMIC,
     build_elf,
     patch,
     patch_section,
@@ -23,6 +32,7 @@ from tests.elf_files import (
     read_field,
     read_section,
     section_index,
+    segment_flags,
 )
 
 VARIANTS = [(64, False), (64, True), (32, False), (32, True)]
@@ -45,6 +55,11 @@ GAPS = {
         dict(symbols=(("__libc_start_main", "UND"), ("__memcpy_chk", "UND"))),
     ),
     "no-fortify": ("no-fortify", dict(symbols=CALLS + (("strcpy", "UND"),))),
+    "text-relocations": ("text-relocations", dict(dynamic=HARDENED_DYNAMIC + (("TEXTREL", 0),))),
+    "relative-library-path": (
+        "relative-library-path",
+        dict(dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib:/opt/app/lib"),)),
+    ),
 }
 
 
@@ -614,6 +629,270 @@ def test_crafted_name_tables_cannot_make_memory_grow(tmp_path):
     assert facts.unchecked is None and not facts.canary
 
 
+def search_path_gap(tmp_path, path, tag="RUNPATH", needed=("libc.so.6",), dynamic=HARDENED_DYNAMIC):
+    """Return the details of the relative-library-path gap of a file, or None without one."""
+    facts, found = gaps(tmp_path, build_elf(needed=needed, dynamic=dynamic + ((tag, path),)))
+    assert found <= {"relative-library-path"}
+    return details(facts, "relative-library-path") if found else None
+
+
+def relative_entries(tmp_path, path, **kwargs):
+    gap = search_path_gap(tmp_path, path, **kwargs)
+    return None if gap is None else gap["relative_entries"]
+
+
+def test_search_path_entries_that_the_gnu_loader_reads_relative_to_the_working_directory(tmp_path):
+    # Absolute folders and folders under $ORIGIN, the folder of the file, are safe. The
+    # GNU loader ignores an empty path, and splits only at colons.
+    for path in ("/usr/lib", "/opt/app/lib:/usr/lib", "$ORIGIN", "$ORIGIN/../lib", "${ORIGIN}/lib",
+                 "$ORIGIN.", "${ORIGIN}", "", "/usr/lib\nlib"):
+        assert search_path_gap(tmp_path, path) is None, path
+    assert search_path_gap(tmp_path, "lib:/opt/app/lib") == {
+        "dynamic_tag": "RUNPATH",
+        "relative_entries": ["lib"],
+        "relative_entry_count": 1,
+        "setuid_or_setgid": False,
+        "secure_mode_entry_count": None,
+    }
+    # An empty entry is the working directory itself.
+    assert relative_entries(tmp_path, ":/usr/lib") == [""]
+    assert relative_entries(tmp_path, "/usr/lib:") == [""]
+    assert relative_entries(tmp_path, "/usr/lib::/opt/lib") == [""]
+    assert relative_entries(tmp_path, ":") == ["", ""]
+    relative = [".", "./lib", "../lib", "~/lib", "lib/../lib", "usr/lib"]
+    assert relative_entries(tmp_path, ":".join(relative)) == relative
+    # $PLATFORM and $LIB expand to relative names, unknown names stay as written, and
+    # $ORIGIN followed by a letter, digit or underscore is another name.
+    names = ["$PLATFORM/lib", "${LIB}", "$LIB", "$FOO/lib", "$ORIGINAL", "$ORIGIN_X", "${ORIGIN", "x$ORIGIN"]
+    names.append("$")
+    assert relative_entries(tmp_path, ":".join(names)) == names
+    assert search_path_gap(tmp_path, "lib", tag="RPATH")["dynamic_tag"] == "RPATH"
+    assert working_directory_entries(b"lib:/usr/lib:", False) == [b"lib", b""]
+
+
+def crafted_path(text, bits=64, wrap=False):
+    """Return a file whose RUNPATH is text, placed where the file bytes of its LOAD segment end.
+
+    With wrap, DT_STRTAB lies past the text and the RUNPATH value wraps around the
+    address space back to it.
+    """
+    data = build_elf(bits=bits, needed=())
+    code = "<QQ" if bits == 64 else "<II"
+    width = struct.calcsize(code)
+    dynamic_at = len(data) + -len(data) % 8
+    shift = 0x100 if wrap else 0
+    entries = [(29, -shift % (1 << bits)), (5, dynamic_at + 4 * width + shift), (10, len(text)), (0, 0)]
+    assert grow(data, b"".join(struct.pack(code, *entry) for entry in entries)) == dynamic_at
+    assert grow(data, text) == dynamic_at + 4 * width
+    patch_segment(data, "DYNAMIC", "p_offset", dynamic_at)
+    return patch_segment(data, "DYNAMIC", "p_filesz", 4 * width)
+
+
+def test_search_paths_are_read_where_the_loader_reads_them(tmp_path):
+    # The loaders read the string at DT_STRTAB plus the entry and never check DT_STRSZ.
+    # They read the needed names the same way, which decide between the GNU and musl rules.
+    for strsz in (0, 0x10, 0x100000):
+        data = build_elf(dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib:/opt/app/lib"),), strsz=strsz)
+        assert details(inspect_file(write(tmp_path, "strsz", data)), "relative-library-path")[
+            "relative_entries"
+        ] == ["lib"], strsz
+        dynamic = HARDENED_DYNAMIC + (("RUNPATH", "/x\nlib"),)
+        musl = build_elf(needed=("libgreet.so", "libc.so"), dynamic=dynamic, strsz=strsz)
+        assert details(inspect_file(write(tmp_path, "musl", musl)), "relative-library-path")[
+            "relative_entries"
+        ] == ["lib"], strsz
+        assert gaps(tmp_path, build_elf(dynamic=dynamic, strsz=strsz))[1] == set(), strsz
+    # The path is read through the segment that holds its address, as in a fixed-address
+    # program, without any needed library, and not at all from outside the loadable segments.
+    fixed = build_elf(elf_type=2, dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib"),))
+    assert gaps(tmp_path, fixed)[1] == {"no-pie", "relative-library-path"}
+    assert relative_entries(tmp_path, "lib", needed=()) == ["lib"]
+    assert search_path_gap(tmp_path, 1 << 20) is None
+    # Addresses wrap around at the width of the ELF class, as in the loaders.
+    for bits in (64, 32):
+        assert gaps(tmp_path, crafted_path(b"lib\0", bits))[1] == {"relative-library-path"}
+        assert gaps(tmp_path, crafted_path(b"lib\0", bits, wrap=True))[1] == {"relative-library-path"}
+    # A string that runs on to the end of its segment's file bytes is cut there, unless
+    # the segment is writable and longer in memory, which the loaders fill with zeros.
+    assert gaps(tmp_path, crafted_path(b"lib:/x\0"))[1] == {"relative-library-path"}
+    assert gaps(tmp_path, crafted_path(b"lib:/x"))[1] == {"relative-library-path"}
+    assert gaps(tmp_path, crafted_path(b"/x:lib"))[1] == set()
+    assert gaps(tmp_path, crafted_path(b"/x:lib\0"))[1] == {"relative-library-path"}
+    longest = b"/" * (MAX_SEARCH_PATH_BYTES - 3) + b":ab"
+    for text, flags, extra, expected in (
+        (b"/x:lib", "RW", 1, {"relative-library-path"}),
+        (b"/x:lib", "R", 1, set()),
+        (b"/x:lib", "RW", 0, set()),
+        # The 64 KiB bound still holds there.
+        (longest, "RW", 1, {"relative-library-path"}),
+        (longest + b"c", "RW", 1, set()),
+    ):
+        data = crafted_path(text)
+        patch_segment(data, "LOAD", "p_flags", segment_flags(flags))
+        patch_segment(data, "LOAD", "p_memsz", len(data) + extra)
+        assert gaps(tmp_path, data)[1] == expected, (text[-6:], flags, extra)
+    # A segment outside the file leaves the names and the path unknown, not an error.
+    data = build_elf(dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib"),))
+    facts, found = gaps(tmp_path, patch_segment(data, "LOAD", "p_offset", 1 << 30))
+    assert facts.needed is None and facts.search_path is None and found == set()
+
+
+def test_runpath_replaces_rpath_and_the_last_entry_counts(tmp_path):
+    both = (("RPATH", "lib"), ("RUNPATH", "/usr/lib"))
+    assert search_path_gap(tmp_path, "/opt/lib", tag="RUNPATH", dynamic=HARDENED_DYNAMIC + both) is None
+    for pair in ((("RPATH", "/usr/lib"), ("RUNPATH", "lib")), (("RUNPATH", "lib"), ("RPATH", "/usr/lib"))):
+        facts, found = gaps(tmp_path, build_elf(dynamic=HARDENED_DYNAMIC + pair))
+        assert details(facts, "relative-library-path")["dynamic_tag"] == "RUNPATH"
+    repeated = HARDENED_DYNAMIC + (("RUNPATH", "lib"),)
+    assert search_path_gap(tmp_path, "/usr/lib", dynamic=repeated) is None
+    repeated = HARDENED_DYNAMIC + (("RUNPATH", "/usr/lib"),)
+    assert relative_entries(tmp_path, "lib", dynamic=repeated) == ["lib"]
+
+
+def test_musl_skips_empty_entries_and_paths_with_other_names(tmp_path):
+    for libc in ("libc.so", "libc.musl-x86_64.so.1"):
+        def entries(path):
+            return relative_entries(tmp_path, path, needed=("libgreet.so", libc))
+
+        assert entries(":/usr/lib") is None and entries("/usr/lib:") is None and entries("/a::/b") is None
+        assert entries("lib:/usr/lib") == ["lib"] and entries(".::lib") == [".", "lib"]
+        # musl splits at newlines too.
+        assert entries("/usr/lib\nlib") == ["lib"]
+        # It expands $ORIGIN and ${ORIGIN}, also when a letter follows.
+        assert entries("lib:$ORIGIN/x:${ORIGIN}:$ORIGINAL") == ["lib"]
+        # Any other name makes musl ignore the whole path.
+        for other in ("$LIB", "$PLATFORM/lib", "${LIB}", "$FOO", "${ORIGIN", "$"):
+            assert entries(f"lib:{other}") is None, other
+    # glibc's libc.so.6 and other libraries are read as the GNU loader reads them.
+    assert relative_entries(tmp_path, ":/usr/lib", needed=("libc.so.6",)) == [""]
+    assert relative_entries(tmp_path, ":/usr/lib", needed=("libc.so.7", "libmusl.so")) == [""]
+    # musl never searches a folder of 510 bytes or more, even with $ORIGIN expanded to
+    # nothing, and the GNU loader has no such limit.
+    kept = [b"x" * 509 + name for name in (b"", b"$ORIGIN", b"${ORIGIN}")]
+    skipped = [b"x" * 510 + name for name in (b"", b"$ORIGIN", b"${ORIGIN}")]
+    assert working_directory_entries(b":".join(kept + skipped), False, musl=True) == kept
+    assert working_directory_entries(b"x" * 600, False) == [b"x" * 600]
+    # A musl path that was cut could name another variable later, so none of it is judged.
+    assert working_directory_entries(b"lib\n/us", True, musl=True) == []
+
+
+def test_secure_mode_entries():
+    # In secure mode, as for set-user-ID programs, the GNU loader drops the entries that
+    # use $ORIGIN anywhere but at their start, and musl ignores a path that uses it.
+    path = b"lib:x$ORIGIN:$ORIGIN/y:${ORIGIN}z:a${ORIGIN}:$ORIGIN_X:"
+    assert working_directory_entries(path, False) == [b"lib", b"x$ORIGIN", b"a${ORIGIN}", b"$ORIGIN_X", b""]
+    assert working_directory_entries(path, False, secure=True) == [b"lib", b"$ORIGIN_X", b""]
+    assert working_directory_entries(b"lib:x$ORIGIN", True, secure=True) == [b"lib"]
+    assert working_directory_entries(b"lib:$ORIGIN/y", False, musl=True) == [b"lib"]
+    assert working_directory_entries(b"lib:$ORIGIN/y", False, musl=True, secure=True) == []
+    assert working_directory_entries(b"lib:/y", False, musl=True, secure=True) == [b"lib"]
+
+
+def test_search_path_evidence_is_bounded_and_escaped(tmp_path):
+    many = [f"lib{index}" for index in range(13)]
+    gap = search_path_gap(tmp_path, ":".join(many))
+    assert gap["relative_entries"] == many[:12] and gap["relative_entry_count"] == 13
+    assert relative_entries(tmp_path, "x" * 300) == ["x" * 256]
+    assert relative_entries(tmp_path, b"lib\xff:/usr/lib") == ["lib\\xff"]
+    assert relative_entries(tmp_path, "biblioth\u00e8que") == ["biblioth\u00e8que"]
+    # A path is read up to 64 KiB, and an entry that may go on past that is not judged.
+    assert MAX_SEARCH_PATH_BYTES == 65_536
+    exact = "/" * (MAX_SEARCH_PATH_BYTES - 4) + ":lib"
+    assert relative_entries(tmp_path, exact) == ["lib"]
+    longer = "/" * (MAX_SEARCH_PATH_BYTES - 3) + ":lib"
+    assert search_path_gap(tmp_path, longer) is None
+    assert relative_entries(tmp_path, "lib:" + "/" * MAX_SEARCH_PATH_BYTES + ":tail") == ["lib"]
+    assert working_directory_entries(b"lib:/us", True) == [b"lib"]
+    huge = build_elf(dynamic=HARDENED_DYNAMIC + (("RUNPATH", ":" * (8 << 20)),))
+    path = write(tmp_path, "huge", huge)
+    tracemalloc.start()
+    try:
+        facts = inspect_file(path)
+        gap = details(facts, "relative-library-path")
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert gap["relative_entry_count"] == MAX_SEARCH_PATH_BYTES and peak < 24 << 20
+
+
+def test_set_id_programs_with_a_relative_search_path_are_high(tmp_path):
+    files, db, out = tmp_path / "bin", tmp_path / "store.db", tmp_path / "out.json"
+    relative = dict(dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib:/opt/app/lib"),))
+    origin = dict(dynamic=HARDENED_DYNAMIC + (("RUNPATH", "x$ORIGIN/lib:/opt/app/lib"),))
+    musl = dict(needed=("libc.so",), dynamic=HARDENED_DYNAMIC + (("RUNPATH", "lib:$ORIGIN/x"),))
+    library = dict(interpreter=False, dynamic=HARDENED_DYNAMIC[:3] + (("RUNPATH", "lib"),))
+    no_canary = dict(relative, symbols=(("__libc_start_main", "UND"), ("__memcpy_chk", "UND")))
+    files_and_results = {
+        # name: (mode, file, severity, setuid_or_setgid, secure_mode_entry_count)
+        "plain": (0o755, relative, "medium", False, None),
+        "setgid": (0o2755, relative, "high", True, 1),
+        "setuid": (0o4755, relative, "high", True, 1),
+        # Linux ignores set-group-ID without group execute permission and runs nothing
+        # without an execute bit.
+        "setgid-group-cannot-run": (0o2745, relative, "medium", False, None),
+        "setuid-nobody-can-run": (0o4644, relative, "medium", False, None),
+        # Secure mode drops entries that use $ORIGIN but do not start with it, and musl
+        # then ignores the whole search path of a program that uses $ORIGIN.
+        "setuid-origin": (0o4755, origin, "medium", True, 0),
+        "setuid-musl": (0o4755, musl, "medium", True, 0),
+        # A shared library does not run as a program.
+        "setuid-library": (0o4755, library, "medium", False, None),
+        # Other rules keep their severity.
+        "setuid-no-canary": (0o4755, no_canary, "high", True, 1),
+    }
+    for name, (mode, arguments, *_) in files_and_results.items():
+        path = write(files, name, build_elf(**arguments))
+        os.chmod(path, mode)
+        if os.stat(path).st_mode & 0o7777 != mode:
+            pytest.skip("this file system does not keep set-user-ID and set-group-ID bits")
+    assert cli.main(["--db", str(db), "binary-scan", str(files), "--output", str(out)]) == 0
+    exported = json.loads(out.read_text(encoding="utf-8"))
+    found = {(item["location"]["file_path"], item["check_id"]): item for item in exported["findings"]}
+    assert found.pop(("setuid-no-canary", "binary.no-stack-protector"))["severity"] == "low"
+    assert set(found) == {(name, "binary.relative-library-path") for name in files_and_results}
+    for name, (_, _, severity, raised, count) in files_and_results.items():
+        item = found[name, "binary.relative-library-path"]
+        verification = item["evidence"]["verification"]
+        assert item["severity"] == severity, name
+        assert (verification["setuid_or_setgid"], verification["secure_mode_entry_count"]) == (raised, count)
+    item = found["setuid", "binary.relative-library-path"]
+    assert item["confidence"] == "suspected"
+    assert item["owasp"] == {"edition": "2021", "category": "A05:2021", "name": "Security Misconfiguration"}
+    assert item["evidence"]["verification"] == {
+        "method": "elf-inspection",
+        "pattern_id": "relative-library-path",
+        "elf_class": "ELF64",
+        "byte_order": "little-endian",
+        "machine": "x86-64",
+        "elf_type": "DYN (position-independent executable or shared library)",
+        "dynamic_tag": "RUNPATH",
+        "relative_entries": ["lib"],
+        "relative_entry_count": 1,
+        "setuid_or_setgid": True,
+        "secure_mode_entry_count": 1,
+        "executed": False,
+    }
+    assert "depends on the folders that the file is run from" in item["description"]
+    assert "Missing hardening" not in item["description"] and "$ORIGIN" in item["remediation"]
+    assert "readelf -dW shows a RUNPATH" in item["reproduction_steps"][0]
+    page = create_app(db).test_client().get(f"/findings/{item['id']}").get_data(as_text=True)
+    assert "Header checks show a library search path relative to the working directory" in page
+    assert "missing build hardening" not in page
+
+
+def test_text_relocations_have_two_spellings(tmp_path):
+    for dynamic, expected in (
+        (HARDENED_DYNAMIC + (("TEXTREL", 0),), {"textrel_entry": True, "df_textrel": False}),
+        (PLT + (("FLAGS", 0xC), ("FLAGS_1", 0x08000001)), {"textrel_entry": False, "df_textrel": True}),
+        (PLT + (("TEXTREL", 0), ("FLAGS", 0xC)), {"textrel_entry": True, "df_textrel": True}),
+    ):
+        facts, found = gaps(tmp_path, build_elf(dynamic=dynamic))
+        assert found == {"text-relocations"} and details(facts, "text-relocations") == expected
+    # A later FLAGS entry replaces an earlier one, as in the GNU loader.
+    assert gaps(tmp_path, build_elf(dynamic=PLT + (("FLAGS", 0xC), ("FLAGS", 0x8))))[1] == set()
+    assert gaps(tmp_path, build_elf(dynamic=PLT + (("FLAGS", 0xB),)))[1] == set()
+
+
 def test_cli_binary_scan_exports_whole_file_findings(tmp_path):
     files, db, out = tmp_path / "bin", tmp_path / "store.db", tmp_path / "out.json"
     write(files, "hardened", build_elf())
@@ -713,6 +992,7 @@ def test_dashboard_shows_binary_findings_without_a_line(tmp_path):
     assert 'value="A05:2021"' in listing and "Security Misconfiguration" in listing
     page = client.get(f"/findings/{item['id']}").get_data(as_text=True)
     assert "Header checks show missing build hardening" in page and "Lightweight pattern" not in page
+    assert "relative to the working directory" not in page
     assert "ELF header and dynamic table inspection (file not executed)" in page
     assert "Confirmed</span>" not in page and "readelf -h shows Type: EXEC" in page
     filtered = client.get(f"/scans/{scan_id}/export.json?owasp=A05:2021").get_json()
@@ -796,3 +1076,57 @@ def test_other_compilers_and_big_endian_builds(tmp_path, compiler):
     facts = inspect_file(compile_program(tmp_path, compiler, no_pie))
     assert [rule for rule, _ in hardening_gaps(facts)] == ["no-pie"]
     assert facts.big_endian is (compiler == "s390x-linux-gnu-gcc")
+
+
+SEARCH_PATHS = {
+    "relative": (["-Wl,-rpath,lib:$ORIGIN/../lib"], ("RUNPATH", ["lib"])),
+    "empty": (["-Wl,-rpath,/opt/app/lib:"], ("RUNPATH", [""])),
+    "rpath": (["-Wl,--disable-new-dtags", "-Wl,-rpath,.:/opt/app/lib"], ("RPATH", ["."])),
+    "platform": (["-Wl,-rpath,$PLATFORM/lib:$LIB"], ("RUNPATH", ["$PLATFORM/lib", "$LIB"])),
+    "origin": (["-Wl,-rpath,$ORIGIN/../lib:/opt/app/lib"], None),
+}
+TEXT_RELOCATION = (
+    '__asm__(".pushsection .text\\n.globl answer\\n.type answer, @function\\nanswer:\\n'
+    'movq table(%rip), %rax\\nret\\ntable:\\n.quad answer\\n.popsection");\n'
+)
+
+
+@pytest.mark.parametrize("case", SEARCH_PATHS)
+def test_gcc_builds_with_library_search_paths(tmp_path, case):
+    flags, expected = SEARCH_PATHS[case]
+    facts = inspect_file(compile_program(tmp_path, "gcc", [*HARDENED, *flags]))
+    found = dict(hardening_gaps(facts))
+    if expected is None:
+        assert found == {}
+    else:
+        assert set(found) == {"relative-library-path"}
+        tag, entries = expected
+        gap = found["relative-library-path"]
+        assert (gap["dynamic_tag"], gap["relative_entries"]) == (tag, entries)
+
+
+def test_gcc_shared_library_with_text_relocations(tmp_path):
+    flags = [flag for flag in HARDENED if flag not in ("-fPIE", "-pie")]
+    library = compile_program(tmp_path, "gcc", ["-shared", "-fPIC", *flags, "-Wl,-z,notext"], TEXT_RELOCATION)
+    facts = inspect_file(library)
+    assert hardening_gaps(facts) == [("text-relocations", {"textrel_entry": True, "df_textrel": True})]
+    facts = inspect_file(compile_program(tmp_path, "gcc", ["-shared", "-fPIC", *flags]))
+    assert hardening_gaps(facts) == []
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("lib:/opt/app/lib", ["lib"]),
+        (":/opt/app/lib", None),
+        ("lib:$LIB", None),
+        ("lib:$ORIGIN/../lib", ["lib"]),
+    ],
+)
+def test_musl_builds_are_read_as_musl_reads_them(tmp_path, path, expected):
+    flags = [flag for flag in HARDENED if "FORTIFY" not in flag]
+    facts = inspect_file(compile_program(tmp_path, "musl-gcc", [*flags, f"-Wl,-rpath,{path}"]))
+    assert facts.musl and facts.needed == ["libc.so"]
+    found = dict(hardening_gaps(facts))
+    assert set(found) <= {"relative-library-path"}
+    assert (found["relative-library-path"]["relative_entries"] if found else None) == expected

@@ -39,7 +39,7 @@ A portfolio and learning project with explicitly documented coverage.
 | SQL injection | Repeated baseline, boolean, and control comparisons | Stable differential behavior; errors alone stay suspected |
 | IDOR | Explicit JSON resources across two verified accounts | Matching resource identity and protected content required |
 | Source analysis | Python/JavaScript SQL construction, eval, secret-like literals. Opt-in C/C++ shell commands and format strings built from non-literal values, and buffer copies, writes and reads without a size limit | Suspected findings; source is never executed |
-| Binary hardening | ELF executables and shared libraries without PIE, a non-executable stack, RELRO, immediate binding, a stack protector or FORTIFY_SOURCE | Suspected findings read from ELF headers. Files are never run |
+| Binary hardening | ELF executables and shared libraries without PIE, a non-executable stack, RELRO, immediate binding, a stack protector or FORTIFY_SOURCE, with text relocations, or with library search paths relative to the working directory | Suspected findings read from ELF headers. Files are never run |
 | Dashboard | Stored scans, findings, filters, JSON exports | Local, read-only SQLite access |
 | SARIF export | SARIF 2.1.0 logs for GitHub code scanning and other SARIF readers | The same redacted findings as the JSON export, with scan errors and limitations |
 
@@ -118,7 +118,8 @@ SQL construction, eval, shell commands, format strings and the C/C++ buffer size
 [A01 Broken Access Control](https://top10.owasp.org/2021/A01_2021-Broken_Access_Control/)
 covers IDOR, and [A07 Identification and Authentication Failures](https://top10.owasp.org/2021/A07_2021-Identification_and_Authentication_Failures/)
 covers suspected hardcoded credentials. [A05 Security Misconfiguration](https://top10.owasp.org/2021/A05_2021-Security_Misconfiguration/)
-covers missing hardening in built ELF files. The 2021 list has no memory-safety category,
+covers missing hardening and library search paths relative to the working directory in
+built ELF files. The 2021 list has no memory-safety category,
 so the buffer size rules use A03, whose mapped CWEs include CWE-20 Improper Input
 Validation. Pattern findings are contextual mappings, not claims that a complete
 OWASP category was assessed.
@@ -334,25 +335,28 @@ appsec binary-scan /usr/bin/ssh
 ```
 
 `binary-scan` reads Linux ELF executables and shared libraries and reports missing
-compiler and linker hardening, as checksec and Debian's `hardening-check` do. It
-reads the ELF header, program headers, dynamic section, section headers and dynamic
-symbol table of each file with bounded reads, in Python and without other tools.
-Files are never loaded, linked or run. Binary scans read files with `os.pread` and
-open them through their folder, so they run on Linux, macOS and other Unix systems,
-and on Windows the command exits 1. 32 and 64-bit files of either byte order are
-read for any machine. The rules describe Linux user programs. Kernel images,
-firmware and other bare-metal files are judged by the same rules, so their findings
-may not apply.
+compiler and linker hardening, as checksec and Debian's `hardening-check` do, and
+library search paths that make a program load libraries from the folder it is run
+from. It reads the ELF header, program headers, dynamic section, section headers and
+dynamic symbol table of each file with bounded reads, in Python and without other
+tools. Files are never loaded, linked or run. Binary scans read files with
+`os.pread` and open them through their folder, so they run on Linux, macOS and other
+Unix systems, and on Windows the command exits 1. 32 and 64-bit files of either byte
+order are read for any machine. The rules describe Linux user programs. Kernel
+images, firmware and other bare-metal files are judged by the same rules, so their
+findings may not apply.
 
 | Rule | Reported when | Severity |
 | --- | --- | --- |
 | `no-pie` | the file is a fixed-address executable (ELF type `EXEC`), so address space layout randomization cannot move it | low |
 | `executable-stack` | the `GNU_STACK` program header allows execution, or is missing, which glibc treats as a request for executable stacks on most machines. glibc 2.39 defaults to a non-executable stack on 64-bit PowerPC, 64-bit Arm, RISC-V and LoongArch, so a missing header is not reported there | medium |
 | `writable-executable-segment` | a `LOAD` segment is both writable and executable | medium |
+| `text-relocations` | the dynamic section has a `TEXTREL` entry or the `DF_TEXTREL` flag, so the loader makes the code of the file writable while it writes addresses into it | low |
 | `no-relro` | no `GNU_RELRO` program header covers any bytes | low |
 | `partial-relro` | RELRO is present and the file has procedure linkage table relocations (`JMPREL`), but no `BIND_NOW`, `DF_BIND_NOW` or `DF_1_NOW`, so the linker left the function addresses in `.got.plt` writable | low |
 | `no-stack-protector` | the file imports functions, but no dynamic symbol is `__stack_chk_fail`, `__stack_chk_guard` or `__intel_security_cookie` | low |
 | `no-fortify` | the file needs glibc's `libc.so.6` and imports functions that glibc 2.39 can check, such as `memcpy` or `strcpy`, but no `__*_chk` function | low |
+| `relative-library-path` | the `RUNPATH` of the file, or its `RPATH` when it has no `RUNPATH`, holds an entry that the loader looks up relative to the working directory: an empty entry, or one that starts with neither `/` nor the `$ORIGIN` variable | medium, high for set-user-ID and set-group-ID programs whose loader still reads such an entry with raised rights |
 
 When a header appears twice, the last one counts, as in the kernel and the GNU
 loader. Each finding points at the file, with its path relative to the scanned
@@ -360,8 +364,44 @@ folder, a null line and the rule as its pattern ID. There is no source snippet. 
 verification facts give the ELF class, byte order, machine and type, and the
 values the rule read, such as the `GNU_STACK` flags or up to 12 of the imported
 functions that FORTIFY could check. Findings map to A05 Security Misconfiguration
-and stay suspected: missing hardening makes other bugs easier to exploit but is not
-a vulnerability on its own.
+and stay suspected. Missing hardening makes other bugs easier to exploit but is not
+a vulnerability on its own. A library search path relative to the working directory
+is a weakness of its own, but whether it can be exploited depends on the folders
+that the program is run from and on who can write to them.
+
+Library search paths are read as the GNU C library's loader reads them. It reads
+the path at the address in `DT_STRTAB` plus the entry, without checking `DT_STRSZ`,
+splits it at colons, reads an empty entry, such as the one in `:/usr/lib` or
+`/usr/lib:`, as the working directory, and ignores an empty path. `$ORIGIN` and
+`${ORIGIN}` expand to the folder of the file, while `$PLATFORM` and `$LIB` expand to
+relative names, such as `haswell` and `lib/x86_64-linux-gnu` on the Ubuntu 24.04
+machine where this was checked, and other names, such as `$ORIGINAL` or `$FOO`, stay
+as written. The loader searches these folders before the system library folders, so
+a library put in such a folder runs with the rights of the user who runs the program.
+
+The kernel runs a set-user-ID program, or a set-group-ID program with group execute
+permission, with the rights of the file's owner or group, and its loader then works
+in secure mode. In that mode the GNU loader drops the relative entries that use
+`$ORIGIN` and still reads the other ones, so such a program is reported as high when
+a relative entry is left, and as medium otherwise. A shared library does not run as a program
+and stays medium. File capabilities are not read.
+
+Files that need musl's C library, `libc.so` as musl-gcc links it or `libc.musl-*` as
+on Alpine, are read as musl reads them: it splits at newlines too, skips empty
+entries and folders that can never fit its 512-byte path buffer, ignores a path that
+names anything but `$ORIGIN`, and in secure mode ignores a program's whole path if it
+uses `$ORIGIN`. The needed library names that decide this are read like the path.
+Android programs also need `libc.so` and are read the same way, which was not checked
+against Android's loader.
+
+The verification facts name the dynamic tag that was read and give up to 12 of the
+relative entries, each cut at 256 bytes, and their count, whether the kernel raises
+the rights of the file as a program (`setuid_or_setgid`) and, if so, how many of the
+relative entries secure mode leaves (`secure_mode_entry_count`). A path is read up to
+64 KiB and no further than the bytes of its segment in the file. A writable segment
+that is longer in memory than in the file goes on in zeros, so a path that reaches its
+end ends there. When the read stops before the path ends, the last entry that was read
+is not checked, and a musl path is not checked at all.
 
 A folder scan examines every regular file below it, up to `--max-files` (default
 10,000, at most 100,000), and skips files that are not ELF executables or shared
@@ -404,10 +444,10 @@ code, such as Chromium, counts as Rust and is not checked. Debug information and
 recorded compiler options are not read. Malformed files are errors with a fixed
 reason, such as `Cannot analyze bin/tool: the dynamic segment is empty.`, and leave
 the scan partial, or failed when nothing was analyzed. Reads stop at the Linux
-loader's 64 KiB of program headers, 1 MiB of dynamic entries, 64 KiB of `.comment`
-and 64 MiB for each section header, symbol and string table and for the `.rodata`
-search. Names are compared up to 256 bytes, so a crafted string table cannot make
-each lookup copy more.
+loader's 64 KiB of program headers, 1 MiB of dynamic entries, 64 KiB of `.comment`,
+64 KiB of a library search path and 64 MiB for each section header, symbol and
+string table and for the `.rodata` search. Names are compared up to 256 bytes, so a
+crafted string table cannot make each lookup copy more.
 
 ## SARIF export (unreleased)
 
@@ -433,9 +473,10 @@ description that covers both. Rules carry the tag `security`, the OWASP category
 `external/cwe/cwe-089` for SQL construction and SQL injection, `cwe-095` for `eval`,
 `cwe-798` for hardcoded secrets, `cwe-078` for shell commands, `cwe-134` for format
 strings, `cwe-120` for the three buffer size rules and also `cwe-242` for
-`unbounded-read`, which covers `gets`, `cwe-079` for cross-site scripting and `cwe-639`
-for IDOR. Binary rules report a missing protection rather than a weakness and have no
-CWE tag. A finding's severity becomes the result's level: `error` for critical and high,
+`unbounded-read`, which covers `gets`, `cwe-079` for cross-site scripting, `cwe-639`
+for IDOR and `cwe-427` for library search paths relative to the working directory. The
+other binary rules report a missing protection rather than a weakness and have no CWE
+tag. A finding's severity becomes the result's level: `error` for critical and high,
 `warning` for medium and `note` for low and informational. A rule's highest severity
 gives the `security-severity` score that GitHub sorts alerts by: 9.5 for critical, 8.0
 for high, 5.5 for medium and 2.0 for low. The message of a suspected finding ends with
