@@ -617,6 +617,104 @@ Not verified here: Windows and macOS, where the system's reasons for file errors
 differently. No web target was scanned beyond a closed loopback port, since every
 refused command stops before its first request.
 
+## Unreleased library search path and text relocation rules, 2026-12-18
+
+Local Python 3.13.18, 3.12.3 and 3.11.18 with Playwright Chromium. `pytest -q` →
+**416 passed**, 3 skipped on each (389 passed and 3 skipped before), 27 of the tests
+new. `ruff check appsec tests examples` → clean. `git diff --check` → clean. As root
+without the DAC capabilities, and as an unprivileged user as in CI,
+`tests/test_binary.py` and `tests/test_sarif.py` → 153 passed.
+
+On main's `appsec/binary.py`, `appsec/sarif.py`, `appsec/cli.py` and finding page,
+with stand-ins for the two names that the new tests import, 26 of the 27 new tests
+fail, and so does the changed test of the SARIF CWE tags. The new test that passes
+checks that a gcc build whose search path holds only `$ORIGIN` and absolute folders is
+not reported. Each of 59 variants of the change that drop or alter one part of it made
+a test fail, among them `RPATH` winning over `RUNPATH`, `$ORIGIN` followed by an
+underscore, `${ORIGIN}`, an empty path, empty entries, a check of `DT_STRSZ`, a path
+that runs to the end of its segment, the zeros after a writable segment, addresses
+that wrap around, musl's newline separator, its handling of other `$` names, its
+510-byte folder limit, the detection of musl by `libc.so` and `libc.musl-*` without
+`DT_STRSZ`, the 64 KiB bound and the entry it cuts, the set-user-ID and set-group-ID
+conditions, secure mode in both loaders, the high severity, the finding and dashboard
+notes and the SARIF tag.
+
+End to end, gcc 13.3 and musl-gcc 1.2.4 built programs that need a library
+`libgreet.so` and carry a `RUNPATH` or `RPATH`, and each ran from a folder that holds a
+planted copy of the library where the path points. glibc 2.39 loaded the planted copy
+for 10 of 11 programs, all but `$ORIGIN/missing`: for `lib`, for empty entries at the
+start, in the middle and at the end, for `$PLATFORM/lib` (`haswell/lib` here), `$LIB`
+(`lib/x86_64-linux-gnu`), and for `$FOO/lib`, `$ORIGINAL` and `${ORIGIN/lib`, which it
+keeps as written. musl loaded it for `lib`, for `lib:$ORIGIN/missing` and for an
+`RPATH` of `lib`, but not for empty entries or for paths that name `$FOO`. Set-ID root
+copies then ran as an unprivileged user. Three glibc programs, with `lib`, an empty
+first entry and an `RPATH` of `lib`, and a musl program with `lib` ran the planted
+library with effective user ID 0, and a set-group-ID copy with group execute
+permission ran it with effective group ID 0 and `AT_SECURE` set. With mode 2745,
+without group execute, the group ID stayed the user's. In secure mode glibc skipped
+the entry `sub$ORIGIN`, which it expands in a normal run, and loaded the trusted copy
+from the next entry, and musl ignored the whole path `lib:$ORIGIN/missing` followed by
+the trusted folder, while copies without the set-user-ID bit loaded the planted
+library through both paths. Of these 28 programs the scan reported the 23 whose loader
+reads a relative entry when they run without raised rights, and none of the other 5,
+and rated as high exactly the 5 that ran the planted library with raised rights. A gcc shared library with an
+absolute address in `.text`, linked with `-Wl,-z,notext`, has both `TEXTREL` and
+`DF_TEXTREL` and is reported, and `-Wl,-z,text` refuses to link it.
+
+Comparison with GNU readelf 2.42: a separate script read `RUNPATH`, `RPATH`, `TEXTREL`,
+`FLAGS`, `FLAGS_1` and `NEEDED` from `readelf -dW` and the interpreter from `readelf
+-lW`, skipped separate debug files found with `readelf -SW`, and judged each path with
+its own port of glibc 2.39's `_dl_dst_substitute`, secure mode included, or a model of
+musl's `fixup_rpath` and `path_open`, with the set-ID rule of Linux `fs/exec.c`. Its
+findings for the two rules matched the scanner's for all 3,994 ELF files under
+`/usr/bin` (597), `/usr/sbin` (99), `/usr/lib` (2,081), `/usr/libexec` (68),
+`/usr/local` (425), `/opt` (656), the Rust toolchain (19) and the two labs (49), of
+which 1,123 have a search path. In the system folders the rules report one file:
+Ubuntu 24.04's `clang-tools-18` package installs `/usr/lib/llvm-18/bin/clang-query`
+with a `RUNPATH` that ends in an empty entry,
+`$ORIGIN/../lib:/build/llvm-toolchain-18-0pCjIc/llvm-toolchain-18-18.1.3/build-llvm/tools/clang/stage2-bins/lib:`,
+and `LD_DEBUG=libs` shows glibc trying `libstdc++.so.6` and `libc.so.6` in the working
+directory when it starts. No file there has text relocations. For every folder, main
+and the change gave the same other findings, errors, limitations and status. Warm
+scans, alternating main and the change three times, took a median of 3.19 s and 3.16 s
+for `/usr/lib`, 2.35 s and 2.21 s for `/opt`, where 606 of the 656 files have a search
+path to read, and 0.77 s and 0.79 s for `/usr/bin`.
+
+Two independent reviews found these problems, all fixed before the commit:
+
+* The path was read only inside `DT_STRSZ`, so a file whose `DT_STRSZ` is 0 or too
+  small hid a `RUNPATH` that glibc still loads, since glibc and musl read the string at
+  `DT_STRTAB` plus the entry without checking the size. Paths are now read the same
+  way, through the segment that holds them, and tests cover sizes of 0, 16 bytes and
+  1 MiB, a path that runs to the end of its segment and a segment that lies outside
+  the file.
+* Every set-user-ID or set-group-ID file was high. A set-group-ID file without group
+  execute permission does not raise rights, a shared library is not run as a program,
+  and in secure mode glibc drops relative entries that use `$ORIGIN`, while musl
+  ignores a program's whole path if it uses `$ORIGIN`. Findings are now high only when
+  a relative entry is left in secure mode, and the evidence counts those entries.
+* A musl path cut at 64 KiB was still judged, though the unread rest could name
+  another variable and make musl ignore all of it. Such a path is now left unchecked.
+* The text relocation finding named the SELinux permission `execmod`. glibc 2.39 keeps
+  code executable while it makes it writable, which SELinux checks as `execmem`, so
+  the text now says that.
+* musl never searches a folder of 510 bytes or more, and such folders were reported.
+  The rule text said that an entry may start with `$ORIGIN`, which `$ORIGINAL` also
+  does. Such folders are now left out, and the text names the `$ORIGIN` variable.
+* The second review found three gaps that only crafted files reach, each confirmed by
+  running such a file under glibc and musl. The needed names that choose musl's rules
+  were still read inside `DT_STRSZ`, so a musl file with a wrong size was judged by
+  glibc's rules. A `RUNPATH` value that makes the address wrap around was read by the
+  loaders but not by the scanner. A path that ends where a writable segment's file
+  bytes end, with zeros after it in memory, was treated as cut. Needed names are now
+  read like the path, addresses wrap at the width of the ELF class, and such a
+  segment end ends the path.
+
+Not verified here: other loaders such as Android's, `$PLATFORM` and `$LIB` on other
+machines and distributions, and programs with file capabilities, whose loader also
+runs in secure mode. SELinux is not installed, so a refused text relocation was not
+seen. How GitHub code scanning shows the CWE tag was not checked.
+
 ## Remaining scope limits
 
 * Exact hostname allowlist, not DNS/IP pinning or an OS firewall. Redirects are
@@ -647,7 +745,10 @@ refused command stops before its first request.
   buffer size can be reported, and static programs and programs that mix C or C++
   with Rust are not checked for them. Debug information and recorded compiler
   options are not read, kernel images and firmware are judged by the rules for
-  Linux programs, and PE and Mach-O files are not supported.
+  Linux programs, and PE and Mach-O files are not supported. Library search paths
+  are judged by the rules of glibc 2.39 and musl 1.2.4, files that need `libc.so`
+  count as musl, and file capabilities, which also make the loader work in secure
+  mode, are not read.
 * SARIF logs carry web findings as URLs, which GitHub code scanning does not accept,
   and binary findings without a line, which its upload action does not fingerprint.
 * Dashboard is a local read-only companion, without user accounts or scan launch.
